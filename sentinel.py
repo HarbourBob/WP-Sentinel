@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 import urllib.error
 
-VERSION = '0.25.0-rc1'
+VERSION = '0.26.0'
 SEVERITIES = ('high', 'medium', 'review', 'info')
 PHP_SUFFIXES = {'.php', '.phtml', '.php3', '.php4', '.php5', '.php7', '.php8', '.phar', '.pht', '.phtm', '.phps'}
 SCRIPT_SUFFIXES = {'.js', '.html', '.htm', '.svg'}
@@ -118,10 +118,13 @@ def path_findings(rel, name, suffix, data):
     if '/' in rel and (name == '.env' or name.startswith('.env.')):
         add('config-name-outside-root', 'medium' if suffix in PHP_SUFFIXES else 'review', 'An .env-style file below the site root. It can be a stray secrets file, or a payload using that name.')
     if rel.startswith('wp-content/uploads/') and executable_name:
-        if len(data) <= 4096 and COMMENT_ONLY_PHP.fullmatch(data):
-            add('placeholder-php', 'info', 'PHP file in uploads containing only comments, usually a directory-listing placeholder.')
+        if data is not None and ((name == 'index.php' and not data.strip()) or (len(data) <= 4096 and COMMENT_ONLY_PHP.fullmatch(data))):
+            add('placeholder-php', 'info', 'Empty or comment-only PHP file in uploads, usually a directory-listing placeholder.')
         else:
             add('executable-in-uploads', 'high', 'Executable file type in uploads, whatever it contains. Uploads should hold media, not code. Some plugins do write PHP here; review it.')
+    if rel == 'malcare-waf.php':
+        for item in results:
+            item['reason'] += ' MalCare uses this filename. Verify the file against your installed firewall.'
     return results
 
 def inside(path, root):
@@ -185,8 +188,13 @@ def upload_marker_finding(data, suffix, execution_matches):
         return dict(rule='php-marker-in-text', severity='review', line=None,
                     reason='PHP opening marker in a text asset. May be generated source code or an example; context and server handling need review. A marker alone does not demonstrate execution.')
     executable = suffix in {'.php', '.phtml', '.php3', '.php4', '.php5', '.php7', '.php8', '.phar'}
+    first = markers[0]
+    marker = first.group().decode('ascii')
+    explanation = f'Found the PHP opening marker {marker!r} at byte offset {first.start()} in uploads.'
+    if suffix in {'.jpg', '.jpeg', '.zip', '.webp', '.png', '.gif'}:
+        explanation += ' Compressed data can contain these bytes by chance. Compare with the original file.'
     return dict(rule='php-in-uploads', severity='high' if executable or execution_matches else 'medium', line=None,
-                reason='PHP opening marker in uploads. Review content and server handling; the marker alone does not prove malware or execution.')
+                reason=explanation + ' This marker alone does not establish execution.')
 
 def file_kinds(suffix, name, data):
     kinds = []
@@ -204,7 +212,7 @@ def file_kinds(suffix, name, data):
 def oversized_findings(path, rel, name, max_bytes):
     """Padding a file past the limit should not hide it: note it and check both ends."""
     suffix = path.suffix.lower()
-    results = [dict(item, source='file', location=rel, content_complete=False) for item in path_findings(rel, name, suffix, b'')]
+    results = [dict(item, source='file', location=rel, content_complete=False) for item in path_findings(rel, name, suffix, None)]
     if suffix not in TEXT_EXTENSIONS:
         return results
     if suffix in PHP_SUFFIXES:
@@ -369,6 +377,10 @@ def scan_files(root, max_bytes, max_files, inventory=None, separate_sites=(), co
                 if name in {'.htaccess', '.user.ini', 'php.ini'} and re.search(r'auto_(?:prepend|append)_file', text, re.I):
                     matches.append(dict(rule='php-auto-load', severity='medium', reason='Configuration automatically loads a PHP file. May be a legitimate firewall; verify its target.', line=None))
                 for item in matches:
+                    if rel.startswith('wp-content/wflogs/'):
+                        item['reason'] += ' Wordfence keeps firewall data here. Check this file against your Wordfence installation.'
+                    if rel.endswith('/admin-site-enhancements-pro/includes/premium/code-snippets-manager/code-snippets-manager.php'):
+                        item['reason'] += ' This plugin runs saved snippets. Compare the file with the same release from its publisher.'
                     findings.append(dict(item, source='file', location=rel, sha256=hashlib.sha256(data).hexdigest()))
             except (OSError, ValueError):
                 skipped['unreadable'] += 1

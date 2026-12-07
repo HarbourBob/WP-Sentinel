@@ -1,4 +1,4 @@
-WORDPRESS SENTINEL 0.25.0-rc1 — SCANNING, REVIEWS AND CLEAN-UP FROM A WINDOW (PROTOTYPE)
+WORDPRESS SENTINEL 0.26.0 — SCANNING, REVIEWS AND CLEAN-UP FROM A WINDOW (PROTOTYPE)
 
 sentinel-app.py is a window for sentinel-remote.py. You fill in your site's SSH details
 once, press Scan, and the report opens in your browser. Three more windows act on what
@@ -10,8 +10,9 @@ computer. Nothing is installed on the website. See REMOTE.txt for how that works
 
 WHAT YOU NEED
 
-- Python 3 on your computer, from python.org. Tick "tcl/tk" during installation; it is
-  ticked by default.
+- On x64 Windows the WP Sentinel MSI includes Python and Tcl/Tk. Enable OpenSSH Client
+  in Windows Optional features if the Test connection button reports SSH is missing.
+- For the source edition, install Python 3 with Tcl/Tk and an SSH client.
 - SSH turned on for your hosting account, with a key. Your host's control panel has an SSH
   page that shows your username, server and port, and lets you create or upload a key.
   On SiteGround: Site Tools > Devs > SSH Keys Manager. Create a key, set a passphrase, and
@@ -21,12 +22,34 @@ WHAT YOU NEED
 
 STARTING IT
 
-Double-click sentinel-app.py, or run:
+For the Windows edition, double-click the MSI. WP Sentinel opens when installation
+finishes. Open it again from Start whenever you need it. To find the installed files,
+paste %LOCALAPPDATA%\Programs\WP Sentinel into the File Explorer address bar.
+The default evidence folder is sentinel-evidence in your user folder. A previously
+saved evidence location takes precedence. To use scans made with the source edition,
+choose their existing evidence folder in the window.
+
+For the source edition, double-click sentinel-app.py, or run:
 
   python sentinel-app.py
 
 Your entries, apart from any passphrase, are remembered in .wp-sentinel-app.json in your
 user folder. Only file locations and names are kept there, never keys or passphrases.
+
+CONFIGURATIONS AND DAILY SCANS
+
+Choose Configuration > Save configuration to save the connection and scan options
+under a name of your choice. Use Load configuration to switch sites. A saved
+configuration stores key file paths. The keys stay in their original files.
+
+Choose Schedule > Daily scan, enter a local time and press Save daily schedule.
+To receive alerts, choose Create alert settings for email or a webhook, or Browse
+for an existing alerts file. Email settings come from your mail provider. Store
+this private file in your user folder. Leave the field empty for reports only.
+The computer must be on and able to use SSH unattended. Windows uses Task
+Scheduler while you are signed in; macOS and Linux use your user's crontab.
+Saving again replaces this site's task with the displayed time and scan options.
+To stop it, open the same site, choose Daily scan and press Remove schedule.
 
 FIRST TIME
 
@@ -47,13 +70,16 @@ reviews and the post-incident checklist for the newest finished scan of the site
 is filled in. Check
 saved evidence confirms that no saved scan has changed since it was sealed.
 
+Copy report path copies the last page you opened for this configuration, or the
+latest report. Paste it in your browser if the desktop opens HTML in an editor.
+
 The vulnerability check needs a Wordfence key file; see VULNERABILITIES.txt. The database
 check reads the database details from wp-config.php on the server; see REMOTE.txt.
 
 REVIEWS: MARKING FINDINGS YOU HAVE CHECKED
 
 Some findings are harmless and will appear in every scan, such as a security file your
-host or a security plugin added. Once you have checked one, press Reviews, under Latest
+host or a security plugin added. Once you have checked one, press Reviews / mark safe, under Latest
 scan, click the finding, press Mark as reviewed and say briefly what you checked.
 
 A reviewed finding is counted apart in the report, under a Reviewed box, and left out
@@ -62,6 +88,12 @@ entry, exactly as it is in that scan. If it changes, the finding counts again, m
 "changed since your review", so look at it again. Withdraw review undoes a review.
 Files and database entries too large to read in full cannot be reviewed, because there
 is no fingerprint of their whole content to tie the review to.
+
+Export review list saves the latest scan's reviewable findings in editable JSON.
+For each file you checked, set decision to benign and add a note. Use withdraw
+to undo a decision. Leave skip on untouched entries. Import review list previews
+how many decisions will apply. It requires the same site, rule, path and exact
+content hash. Changed or missing findings are skipped.
 
 Clicking a finding shows what it is beneath the list. For database findings that means
 where it is in plain words, such as "Elementor content of 'Home' (page 40)", and for

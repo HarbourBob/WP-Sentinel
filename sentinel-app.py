@@ -24,6 +24,7 @@ import webbrowser
 HERE = Path(__file__).resolve().parent
 REMOTE = HERE / 'sentinel-remote.py'
 SETTINGS = Path.home() / '.wp-sentinel-app.json'
+DEFAULT_EVIDENCE = (Path.home() if Path(sys.base_prefix) == HERE / 'runtime' else HERE) / 'sentinel-evidence'
 USER = re.compile(r'[A-Za-z0-9_][A-Za-z0-9._-]{0,63}')
 SERVER = re.compile(r'[A-Za-z0-9][A-Za-z0-9.-]{0,252}')
 CONTROL_TEXT = re.compile('[\x00-\x08\x0b-\x1f\x7f]')
@@ -40,11 +41,15 @@ remote = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(remote)
 # The scanner's plain-English descriptions of findings, for the Reviews window.
 sentinel = remote.load_module('sentinel')
+desktop = remote.load_module('desktop_tools')
 
 def console_python():
     """python.exe rather than pythonw.exe, so a console window can show prompts."""
     path = Path(sys.executable)
     return str(path.with_name('python.exe')) if path.name.lower() == 'pythonw.exe' else str(path)
+
+def worker_command(action):
+    return [console_python(), '-B', '-u', '-X', 'utf8', str(REMOTE), action]
 
 # Runs one command in its own console window and keeps the window open, so its prompts can be answered.
 CONSOLE_STEP = "import subprocess,sys;print(sys.argv[1]+'\\n');r=subprocess.call(sys.argv[2:]);print('\\nFinished.' if r==0 else '\\nDid not finish (exit '+str(r)+').');input('Press Enter to close this window.')"
@@ -57,12 +62,22 @@ class App:
         # Where the running command's output goes: this window, or one of the clean-up windows.
         self.view = self
         self.windows = {}
+        self.last_page = None
         root.title('WP Sentinel')
         root.minsize(840, 640)
+        menu = tk.Menu(root)
+        root.configure(menu=menu)
+        configs = tk.Menu(menu, tearoff=False)
+        menu.add_cascade(label='Configuration', menu=configs)
+        configs.add_command(label='Save configuration…', command=self.export_settings)
+        configs.add_command(label='Load configuration…', command=self.import_settings)
+        scheduling = tk.Menu(menu, tearoff=False)
+        menu.add_cascade(label='Schedule', menu=scheduling)
+        scheduling.add_command(label='Daily scan…', command=self.schedule)
         saved = self.load_settings()
         self.v = {name: tk.StringVar(value=saved.get(name, default)) for name, default in (
             ('user', ''), ('server', ''), ('port', '22'), ('key', ''), ('root', ''),
-            ('evidence', str(HERE / 'sentinel-evidence')), ('vuln_key', ''))}
+            ('evidence', str(DEFAULT_EVIDENCE)), ('vuln_key', ''))}
         self.o = {name: tk.BooleanVar(value=saved.get('options', {}).get(name, name != 'database')) for name, _, _ in OPTIONS}
 
         frame = ttk.Frame(root, padding=12)
@@ -96,7 +111,8 @@ class App:
         buttons = ttk.Frame(frame)
         buttons.grid(row=row, column=0, columnspan=3, sticky='w', pady=(10, 4)); row += 1
         self.busy_buttons = []
-        for text, command in (('Unlock key', self.unlock_key), ('Test connection', self.test), ('Scan', self.scan), ('Check saved evidence', self.verify)):
+        for text, command in (('Unlock key', self.unlock_key), ('Test connection', self.test), ('Scan', self.scan),
+                              ('Check saved evidence', self.verify)):
             b = ttk.Button(buttons, text=text, command=command)
             b.pack(side='left', padx=(0, 6))
             self.busy_buttons.append(b)
@@ -110,12 +126,13 @@ class App:
             b = ttk.Button(pages, text=text, command=lambda n=name: self.open_page(n))
             b.pack(side='left', padx=(0, 6))
             self.busy_buttons.append(b)
-        for text, command in (('Reviews', lambda: self.open_window('reviews')), ('Checklist', self.checklist)):
+        for text, command in (('Reviews / mark safe', lambda: self.open_window('reviews')), ('Checklist', self.checklist)):
             b = ttk.Button(pages, text=text, command=command)
             b.pack(side='left', padx=(0, 6))
             self.busy_buttons.append(b)
         ttk.Button(pages, text='Evidence folder', command=self.open_evidence).pack(side='left')
 
+        ttk.Button(pages, text='Copy report path', command=self.copy_page).pack(side='left')
         # The tools that change the website, each with its own window, checks and undo.
         fixes = ttk.Frame(frame)
         fixes.grid(row=row, column=0, columnspan=3, sticky='w', pady=(0, 6)); row += 1
@@ -141,13 +158,56 @@ class App:
         except (OSError, ValueError):
             return {}
 
-    def save_settings(self):
+    def settings_values(self):
         value = {name: var.get().strip() for name, var in self.v.items()}
         value['options'] = {name: var.get() for name, var in self.o.items()}
+        return value
+
+    def save_settings(self):
         try:
-            SETTINGS.write_text(json.dumps(value, indent=2), encoding='utf-8')
+            desktop.save_json(SETTINGS, self.settings_values())
         except OSError:
             pass
+
+    def export_settings(self):
+        path = filedialog.asksaveasfilename(title='Save site configuration', defaultextension='.json',
+                                            filetypes=[('Site configuration', '*.json')])
+        if path:
+            try:
+                desktop.save_json(path, self.settings_values())
+                self.status.set('Configuration saved to ' + path)
+            except OSError as error:
+                messagebox.showerror('Save configuration', str(error))
+
+    def import_settings(self):
+        if self.process or self.windows:
+            messagebox.showinfo('Load configuration', 'Finish the current operation and close the site windows first.')
+            return
+        path = filedialog.askopenfilename(title='Load site configuration', filetypes=[('Site configuration', '*.json')])
+        if not path:
+            return
+        try:
+            candidate = Path(path)
+            if candidate.stat().st_size > 65536:
+                raise ValueError('This file is too large for a site configuration.')
+            config = json.loads(candidate.read_text('utf-8-sig'))
+            if not isinstance(config, dict) or not {'server', 'user', 'root'} <= config.keys():
+                raise ValueError('Choose a WP Sentinel desktop configuration.')
+            values = {k: config.get(k, {'port': '22', 'evidence': str(DEFAULT_EVIDENCE)}.get(k, '')) for k in self.v}
+            options = config.get('options', {})
+            if not all(isinstance(v, str) for v in values.values()) or not isinstance(options, dict):
+                raise ValueError('Invalid configuration fields.')
+            if any(type(options.get(k, False)) is not bool for k in self.o):
+                raise ValueError('Invalid scan options.')
+            for key, value in values.items():
+                self.v[key].set(value)
+            for key, variable in self.o.items():
+                variable.set(options.get(key, key != 'database'))
+            self.last_page = None
+            self.save_settings()
+            self.status.set('Configuration loaded from ' + path)
+        except (ValueError, OSError) as error:
+            messagebox.showerror('Load configuration', str(error))
 
     def pick_key(self):
         path = filedialog.askopenfilename(title='Choose your SSH private key', initialdir=Path.home() / '.ssh')
@@ -164,7 +224,7 @@ class App:
         if path:
             self.v['evidence'].set(path)
 
-    def settings(self):
+    def settings(self, require_root=True):
         """The checked connection details, or None after telling the user what to fix."""
         user, server, root = (self.v[n].get().strip() for n in ('user', 'server', 'root'))
         key = self.v['key'].get().strip()
@@ -177,13 +237,13 @@ class App:
             problem = 'Enter the SSH port number, such as 18765 or 22.'
         elif key and not Path(key).is_file():
             problem = 'The private key file was not found.'
-        elif not root.startswith('/') or not remote.valid_remote_root(root):
+        elif require_root and not remote.valid_remote_root(root):
             problem = 'Enter the site folder on the server as a full path starting with /.'
         if problem:
             messagebox.showwarning('WP Sentinel', problem)
             return None
         self.save_settings()
-        return dict(target=user + '@' + server, port=str(int(self.v['port'].get())), key=key, root=root)
+        return dict(target=user + '@' + server, port=str(int(self.v['port'].get())), key=os.path.abspath(key) if key else '', root=root)
 
     def ssh_base(self, s):
         return ['ssh', '-p', s['port']] + (['-i', s['key']] if s['key'] else [])
@@ -192,7 +252,7 @@ class App:
         return ['--host', s['target'], '--port', s['port']] + (['--identity', s['key']] if s['key'] else [])
 
     def evidence(self):
-        return Path(os.path.abspath(self.v['evidence'].get().strip() or HERE / 'sentinel-evidence'))
+        return Path(os.path.abspath(self.v['evidence'].get().strip() or DEFAULT_EVIDENCE))
 
     # Output -----------------------------------------------------------------------------------
     def write(self, text):
@@ -300,7 +360,7 @@ class App:
         self.status.set('Type your passphrase in the window that opened, then press Test connection.')
 
     def test(self):
-        s = self.settings()
+        s = self.settings(require_root=False)
         if not s:
             return
         argv = self.ssh_base(s) + ['-o', 'BatchMode=yes', '-T', s['target'], "python3 -c \"print('Python found on the server')\""]
@@ -354,18 +414,22 @@ class App:
         else:
             self.status.set('The old record could not be removed. See "IF IT GOES WRONG" in documentation/APP.txt.')
 
-    def scan(self):
-        s = self.settings()
-        if not s:
-            return
-        argv = [sys.executable, '-u', str(REMOTE), 'scan'] + self.connection_args(s) + ['--root', s['root'], '--evidence-dir', str(self.evidence()), '--unattended']
+    def scan_arguments(self, s):
+        argv = worker_command('scan') + self.connection_args(s) + ['--root', s['root'], '--evidence-dir', str(self.evidence()), '--unattended']
         argv += [flag for name, _, flag in OPTIONS if self.o[name].get()]
         vuln_key = self.v['vuln_key'].get().strip()
         if vuln_key:
             if not Path(vuln_key).is_file():
                 messagebox.showwarning('WP Sentinel', 'The Wordfence key file was not found.')
                 return
-            argv += ['--vuln-key-file', vuln_key]
+            argv += ['--vuln-key-file', os.path.abspath(vuln_key)]
+        return argv
+
+    def scan(self):
+        s = self.settings()
+        argv = self.scan_arguments(s) if s else None
+        if not argv:
+            return
         def done(code):
             if code == 0:
                 self.status.set('Scan finished and sealed. Opening the report.')
@@ -380,8 +444,20 @@ class App:
                 self.status.set('The scan did not finish (exit ' + str(code) + '). See the messages below.')
         self.run(argv, 'Scanning (this can take several minutes)', done)
 
+    def schedule(self):
+        settings = self.settings()
+        if not settings:
+            return
+        if self.process:
+            messagebox.showinfo('Daily scan', 'Wait for the current operation to finish.')
+            return
+        if 'schedule' in self.windows:
+            self.windows['schedule'].top.lift()
+            return
+        self.windows['schedule'] = ScheduleWindow(self, settings)
+
     def verify(self):
-        self.run([sys.executable, '-u', str(REMOTE), 'verify', '--evidence-dir', str(self.evidence())], 'Checking saved evidence')
+        self.run(worker_command('verify') + ['--evidence-dir', str(self.evidence())], 'Checking saved evidence')
 
     def latest_run(self):
         """Newest run folder with a report for this site. Found on disk, not read from the scan's output."""
@@ -405,7 +481,29 @@ class App:
             messagebox.showinfo('WP Sentinel', {'timeline.html': 'The latest scan has no timeline.',
                                                 'vulnerabilities.html': 'The latest scan has no vulnerability check. Add a Wordfence key file and scan again.'}.get(name, name + ' was not found.'))
             return
-        webbrowser.open(page.as_uri())
+        self.show_page(page)
+
+    def show_page(self, page):
+        self.last_page = (self.settings_values(), page)
+        try:
+            opened = desktop.browser_open(page)
+        except (OSError, ValueError, subprocess.SubprocessError):
+            opened = False
+        self.status.set(('Opened in browser: ' if opened else 'Open this path in your browser: ') + str(page))
+        if not opened:
+            self.copy_page()
+
+    def copy_page(self):
+        if self.last_page and self.last_page[0] == self.settings_values() and self.last_page[1].is_file():
+            page = self.last_page[1]
+        else:
+            run = self.latest_run()
+            if not run:
+                return
+            page = remote.render_view(run)
+        self.root.clipboard_clear()
+        self.root.clipboard_append(str(page.resolve()))
+        self.status.set('Path copied. Paste it into your browser: ' + str(page))
 
     def checklist(self):
         run_dir = self.latest_run()
@@ -413,15 +511,15 @@ class App:
             return
         page = run_dir.parent / ('checklist-' + run_dir.name) / 'checklist.html'
         if page.is_file():
-            webbrowser.open(page.as_uri())
+            self.show_page(page)
             return
         def done(code):
             if code == 0 and page.is_file():
                 self.status.set('Checklist made.')
-                webbrowser.open(page.as_uri())
+                self.show_page(page)
             else:
                 self.status.set('Could not make the checklist. See the messages below.')
-        self.run([sys.executable, '-u', str(REMOTE), 'checklist', '--run', str(run_dir)], 'Making the checklist', done)
+        self.run(worker_command('checklist') + ['--run', str(run_dir)], 'Making the checklist', done)
 
     def open_window(self, kind):
         """The reviews, quarantine, clean copies or database fixes window for the latest scan."""
@@ -678,7 +776,7 @@ class ListWindow:
         self.top.destroy()
 
     def command(self, action, *more):
-        return [sys.executable, '-u', str(REMOTE), action] + self.app.connection_args(self.s) + ['--root', self.s['root'], '--unattended', *more]
+        return worker_command(action) + self.app.connection_args(self.s) + ['--root', self.s['root'], '--unattended', *more]
 
     # Lists ----------------------------------------------------------------------------------------
     def fill_choices(self):
@@ -943,6 +1041,119 @@ class ListWindow:
             self.status.set(self.words['undone'] if code == 0 else 'Some files were not changed back. See the messages below.')
         self.app.run(argv, self.words['undoing'], done, view=self)
 
+class ScheduleWindow:
+    def __init__(self, app, settings):
+        self.app, self.settings = app, settings
+        self.top = top = tk.Toplevel(app.root)
+        top.title('Daily scan')
+        top.transient(app.root)
+        top.grab_set()
+        frame = ttk.Frame(top, padding=14)
+        frame.pack(fill='both', expand=True)
+        ttk.Label(frame, text='Daily scan for ' + settings['target'], font=('Segoe UI', 11, 'bold')).grid(columnspan=3, sticky='w')
+        ttk.Label(frame, text='Use the current scan options. Keep this computer on, signed in, and able to connect by SSH.').grid(row=1, columnspan=3, sticky='w')
+        self.target = settings['target'] + ':' + settings['port']
+        self.saved = SETTINGS.parent / '.wp-sentinel-schedules' / (desktop.task_name(self.target, settings['root']) + '.json')
+        try:
+            previous = json.loads(self.saved.read_text('utf-8'))
+        except (OSError, ValueError):
+            previous = {}
+        self.clock = tk.StringVar(value=previous.get('time', '03:00'))
+        self.alerts = tk.StringVar(value=previous.get('alerts', ''))
+        for row, label, value in ((2, 'Local time (24-hour)', self.clock), (3, 'Alert settings (optional)', self.alerts)):
+            ttk.Label(frame, text=label).grid(row=row, column=0, sticky='w', pady=4)
+            ttk.Entry(frame, textvariable=value, width=44).grid(row=row, column=1, sticky='ew')
+        ttk.Button(frame, text='Browse…', command=self.browse).grid(row=3, column=2)
+        ttk.Button(frame, text='Create alert settings…', command=self.create_alerts).grid(row=4, column=1, sticky='w')
+        ttk.Label(frame, wraplength=500, text='Alerts report new or changed findings and failed checks. Leave the file blank to save daily reports without notifications.').grid(row=5, columnspan=3, sticky='w', pady=6)
+        buttons = ttk.Frame(frame)
+        buttons.grid(row=6, columnspan=3, sticky='w')
+        for label, command in [('Save daily schedule', self.enable), ('Remove schedule', self.remove), ('Close', self.close)]:
+            ttk.Button(buttons, text=label, command=command).pack(side='left', padx=(0, 6))
+        top.protocol('WM_DELETE_WINDOW', self.close)
+
+    def close(self):
+        self.app.windows.pop('schedule', None)
+        self.top.destroy()
+
+    def browse(self):
+        path = filedialog.askopenfilename(parent=self.top, title='Choose alert settings', filetypes=[('Alert settings', '*.json')])
+        if path:
+            self.alerts.set(path)
+
+    def create_alerts(self):
+        parent = self.top
+        config = {'format': 'sentinel-alerts-1'}
+        email = messagebox.askyesnocancel('Create alert settings', 'Use email alerts? Choose No to use a webhook.', parent=parent)
+        if email is None:
+            return
+        if email:
+            fields = {}
+            for key, prompt in [('smtp_host', 'Outgoing mail (SMTP) server'), ('from', 'Sender email address'),
+                                ('to', 'Recipient email address'), ('username', 'SMTP username (blank if unused)')]:
+                value = simpledialog.askstring('Email alerts', prompt, parent=parent)
+                if value is None:
+                    return
+                fields[key] = value.strip()
+            fields['to'] = [fields['to']] if fields['to'] else []
+            if fields['username']:
+                password = simpledialog.askstring('Email alerts', 'SMTP password or app password', show='*', parent=parent)
+                if password is None:
+                    return
+                fields['password'] = password
+            port = simpledialog.askinteger('Email alerts', 'SMTP port (587 for STARTTLS, 465 for TLS)', initialvalue=587,
+                                           minvalue=1, maxvalue=65535, parent=parent)
+            if port is None:
+                return
+            fields.update(port=port, security='ssl' if port == 465 else 'starttls')
+            config['email'] = fields
+        else:
+            url = simpledialog.askstring('Webhook alerts', 'HTTPS webhook address', show='*', parent=parent)
+            if not url:
+                return
+            config['webhook'] = {'url': url.strip()}
+        path = filedialog.asksaveasfilename(title='Save private alert settings', parent=parent,
+                                            defaultextension='.json', filetypes=[('Alert settings', '*.json')])
+        if path:
+            try:
+                remote.load_module('monitoring').validate_config(config)
+                desktop.save_json(path, config)
+                self.alerts.set(path)
+            except (OSError, ValueError) as error:
+                messagebox.showerror('Alert settings', str(error), parent=parent)
+
+    def enable(self):
+        argv = self.app.scan_arguments(self.settings)
+        if not argv:
+            return
+        try:
+            if self.alerts.get().strip():
+                path = Path(self.alerts.get().strip()).resolve()
+                remote.load_module('monitoring').load_config(path)
+                argv += ['--alert-config', str(path)]
+            self.saved.parent.mkdir(mode=0o700, exist_ok=True)
+            desktop.daily_schedule(self.target, self.settings['root'], self.clock.get().strip(), argv)
+            try:
+                desktop.save_json(self.saved, dict(time=self.clock.get().strip(), alerts=self.alerts.get().strip()))
+            except OSError as error:
+                messagebox.showwarning('Daily scan', 'The task is scheduled, but its form settings could not be saved: ' + str(error), parent=self.top)
+            self.app.status.set('Daily scan scheduled for ' + self.clock.get() + ' local time.')
+            self.close()
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            messagebox.showerror('Daily scan', str(error), parent=self.top)
+
+    def remove(self):
+        if not messagebox.askyesno('Remove daily scan', 'Remove the daily scan for this site?', parent=self.top):
+            return
+        try:
+            desktop.daily_schedule(self.target, self.settings['root'], None)
+            self.saved.unlink(missing_ok=True)
+            self.app.status.set('Daily schedule removed.')
+            self.close()
+        except (ValueError, OSError, subprocess.SubprocessError) as error:
+            messagebox.showerror('Daily scan', str(error), parent=self.top)
+
+
 class ReviewWindow:
     """Mark findings in the latest scan that you checked and found harmless, or withdraw that.
     Reviews are kept on this computer and cover each file exactly as scanned. See documentation/APP.txt."""
@@ -980,6 +1191,10 @@ class ReviewWindow:
             b.pack(side='left', padx=(0, 6))
         ttk.Button(row, text='Open the report', command=lambda: app.open_page('report.html')).pack(side='left', padx=(0, 6))
         ttk.Button(row, text='Close', command=self.close).pack(side='right')
+        listrow = ttk.Frame(frame)
+        listrow.pack(fill='x', pady=(6, 0))
+        ttk.Button(listrow, text='Export review list…', command=self.export_list).pack(side='left')
+        ttk.Button(listrow, text='Import review list…', command=self.import_list).pack(side='left', padx=6)
         self.show_info = tk.BooleanVar(value=False)
         ttk.Checkbutton(row, text='Show info findings', variable=self.show_info, command=self.refresh).pack(side='left', padx=(12, 0))
         self.status = tk.StringVar()
@@ -1055,6 +1270,35 @@ class ReviewWindow:
             if plain.get('verdict'):
                 self.detail.insert('end', plain['verdict'] + '\n', 'warn' if plain.get('warn') else '')
         self.detail.configure(state='disabled')
+
+    def export_list(self):
+        path = filedialog.asksaveasfilename(parent=self.top, title='Export editable review list', defaultextension='.json')
+        if path:
+            try:
+                desktop.save_json(path, remote.review_list(self.run_dir))
+                self.status.set('List exported. Set checked entries to benign with a note, then import the file.')
+            except (OSError, ValueError, RuntimeError) as error:
+                messagebox.showerror('Export review list', str(error), parent=self.top)
+
+    def import_list(self):
+        path = filedialog.askopenfilename(parent=self.top, title='Choose review list')
+        if not path:
+            return
+        try:
+            file = Path(path)
+            if file.stat().st_size > 32 * 1024 * 1024:
+                raise ValueError('Review lists must be smaller than 32 MiB.')
+            changes, skipped = remote.review_list_changes(self.run_dir, json.loads(file.read_text('utf-8-sig')))
+            self.status.set(f'{len(changes)} new decisions. Skipped {skipped} missing or changed findings.')
+            if not changes or not messagebox.askyesno('Import reviews', self.status.get() + '\nApply these decisions?', parent=self.top):
+                return
+            folder = self.run_dir.parent / 'review-notes'
+            folder.mkdir(mode=0o700, exist_ok=True)
+            desktop.save_json(folder / (os.urandom(16).hex() + '.json'), dict(format='sentinel-review-batch-1', records=changes))
+            self.status.set(f'Applied {len(changes)} reviews. Skipped {skipped} missing or changed findings.')
+            self.refresh()
+        except (OSError, ValueError, RuntimeError) as error:
+            messagebox.showerror('Import review list', str(error), parent=self.top)
 
     def record(self, number, finding, decision, note):
         args = argparse.Namespace(run=self.run_dir, finding=number, sha256=finding['sha256'], note=note, decision=decision)

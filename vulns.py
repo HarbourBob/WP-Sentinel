@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import re
+import tempfile
 import urllib.error
 import urllib.request
 
@@ -112,15 +113,20 @@ def slim(feed):
 
 def write_index(index, cache, downloaded):
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
-    pending = cache / 'wordfence-index.json.tmp'
-    pending.write_text(json.dumps({'format': 'sentinel-vuln-index-1', 'source': SOURCE, 'downloaded_utc': downloaded, 'vulnerabilities': index}), encoding='utf-8')
-    os.replace(pending, cache / 'wordfence-index.json')
+    with tempfile.NamedTemporaryFile(dir=cache, prefix='wordfence-index-', delete=False) as stream:
+        pending = Path(stream.name)
+    try:
+        pending.write_text(json.dumps({'format': 'sentinel-vuln-index-1', 'source': SOURCE, 'downloaded_utc': downloaded, 'vulnerabilities': index}), encoding='utf-8')
+        os.replace(pending, cache / 'wordfence-index.json')
+    finally:
+        pending.unlink(missing_ok=True)
 
 def download(key, cache):
     """Fetch the whole feed to disk, then keep the slim index. Returns the index file contents."""
     cache.mkdir(mode=0o700, parents=True, exist_ok=True)
     request = urllib.request.Request(FEED_URL, headers={'Authorization': 'Bearer ' + key, 'User-Agent': 'wp-sentinel'})
-    pending = cache / 'wordfence-feed.json.tmp'
+    with tempfile.NamedTemporaryFile(dir=cache, prefix='wordfence-feed-', delete=False) as stream:
+        pending = Path(stream.name)
     try:
         with urllib.request.urlopen(request, timeout=300) as response, pending.open('wb') as target:
             total = 0
@@ -162,7 +168,11 @@ def load_feed(cache, key=None, feed_file=None, max_age_hours=24):
         error.close()
         reason = {401: 'the API key was refused', 403: 'the API key was refused', 429: 'Wordfence is limiting requests; try again later'}.get(error.code, f'HTTP {error.code}')
     except (urllib.error.URLError, OSError, ValueError) as error:
-        reason = type(error).__name__
+        cause = getattr(error, 'reason', error)
+        if isinstance(cause, FileNotFoundError):
+            reason = 'a local file required for the download is missing; check the installation and feed cache folder'
+        else:
+            reason = type(cause).__name__
     if data:
         notes.append(f'Could not refresh the feed ({reason}); the cached copy from {data["downloaded_utc"][:16]} UTC was used.')
         return data, notes

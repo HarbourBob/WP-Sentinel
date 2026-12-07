@@ -1,4 +1,12 @@
-# WP Sentinel 0.25.0-rc1: Feature List
+# WP Sentinel 0.26.0: Feature List
+
+Both desktop editions support named settings in **Configuration**, daily scans
+with optional email or webhook alerts in **Schedule**, and editable review lists
+under **Reviews / mark safe**. Reviews apply to exact file contents and lapse
+after a change. **Copy report path** copies the last opened report page.
+The timeline groups file activity by plugin and theme and shows observed version
+changes between remote scans. The Windows installer includes the TLS runtime
+files needed for the Wordfence feed.
 
 > **Back up your site first, if at all possible.** Keep the backup away from the website.
 

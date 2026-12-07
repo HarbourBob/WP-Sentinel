@@ -46,13 +46,18 @@ def build(inventory, since=None):
     names = inventory.get('owner_names') if isinstance(inventory.get('owner_names'), dict) else {}
     finished = parse_time(inventory.get('finished_utc'))
     modified_days, changed_days = collections.Counter(), collections.Counter()
+    groups = collections.defaultdict(collections.Counter)
     rows, flagged = [], []
     for path, entry in entries.items():
         mtime, ctime = parse_time(entry.get('mtime_utc')), parse_time(entry.get('ctime_utc'))
         if mtime is None and ctime is None:
             continue
         if mtime:
-            modified_days[mtime.date().isoformat()] += 1
+            day = mtime.date().isoformat()
+            modified_days[day] += 1
+            parts = path.split('/')
+            if len(parts) >= 3 and parts[0] == 'wp-content' and parts[1] in ('plugins', 'themes'):
+                groups[day]['/'.join(parts[1:3])] += 1
         if ctime:
             changed_days[ctime.date().isoformat()] += 1
         mode = int(entry['mode'], 8) if 'mode' in entry else None
@@ -101,8 +106,24 @@ def build(inventory, since=None):
                 main_owner=dict(uid=main_uid, name=names.get(str(main_uid))) if main_uid is not None else None,
                 owner_counts={str(uid): dict(entries=count, name=names.get(str(uid))) for uid, count in owners.most_common()},
                 flag_counts=dict(collections.Counter(f for r in flagged for f in r['flags'])), bulk_status_changes=bulk,
-                by_day=[dict(day=d, modified=modified_days[d], status_changed=changed_days[d]) for d in days],
+                by_day=[dict(day=d, modified=modified_days[d], status_changed=changed_days[d], components=dict(groups[d].most_common())) for d in days],
                 flagged=flagged, entries_total=len(rows), entries=rows[:MAX_ENTRIES])
+
+def version_changes(before, after):
+    changes = []
+    for kind in ('plugins', 'themes'):
+        old = {p['slug']: p.get('version') for p in before.get(kind, []) if isinstance(p, dict) and p.get('slug')}
+        for item in after.get(kind, []):
+            if not isinstance(item, dict):
+                continue
+            slug, version = item.get('slug'), item.get('version')
+            if not slug or not version:
+                continue
+            if old.get(slug) and old[slug] != version:
+                changes.append(dict(component=f'{kind}/{slug}', before=old[slug], after=version))
+            elif kind in before and slug not in old:
+                changes.append(dict(component=f'{kind}/{slug}', before='first seen since previous scan', after=version))
+    return changes
 
 def render(result, limit=500):
     e = lambda v: html.escape('' if v is None else str(v))
@@ -139,10 +160,17 @@ def render(result, limit=500):
         page.append('<tr><td>' + e(b['start_utc'][:19].replace('T', ' ')) + '</td><td>' + e(b['end_utc'][:19].replace('T', ' ')) + '</td><td>' + e(b['entries'])
                     + '</td><td class="p">' + e(b['example']) + '</td></tr>')
     page.append('</table></div>')
+    changes = result.get('version_changes', [])
+    if changes:
+        page.append('<h2>Newly observed software and version changes</h2><ul>')
+        for change in changes:
+            page.append('<li>' + e(change['component']) + ': ' + e(change['before']) + ' → ' + e(change['after']) + '</li>')
+        page.append('</ul><p>These differences were observed between scans. The exact installation or update time and the cause of individual writes are unknown.</p>')
     page.append('<h2>Activity by day</h2><p>Files whose content was last written each day, newest first. A burst on one day stands out here.</p><details open><summary>'
-                + e(len(result['by_day'])) + ' days</summary><div class="scroll"><table><tr><th>Day</th><th>Modified</th><th>Status changed</th><th></th></tr>')
+                + e(len(result['by_day'])) + ' days</summary><div class="scroll"><table><tr><th>Day</th><th>Modified</th><th>Status changed</th><th>Plugin and theme entries modified</th><th></th></tr>')
     for d in result['by_day'][:limit]:
-        page.append('<tr><td>' + e(d['day']) + '</td><td>' + e(d['modified']) + '</td><td>' + e(d['status_changed']) + '</td><td style="width:40%"><div class="bar" style="width:'
+        page.append('<tr><td>' + e(d['day']) + '</td><td>' + e(d['modified']) + '</td><td>' + e(d['status_changed']) + '</td><td class="p">'
+                    + '<br>'.join(e(slug) + ' (' + e(count) + ')' for slug, count in d.get('components', {}).items()) + '</td><td style="width:16%"><div class="bar" style="width:'
                     + str(round(100 * d['modified'] / peak, 1)) + '%"></div></td></tr>')
     page.append('</table></div></details><h2>Most recent</h2><div class="scroll">' + table(result['entries'], result['entries_total']) + '</div>')
     return ''.join(page)

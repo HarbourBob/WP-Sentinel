@@ -45,7 +45,9 @@ def load_config(path):
         raise ValueError('Alert settings must be a small regular file.')
     if os.name == 'posix' and path.stat().st_mode & 0o077:
         raise ValueError('Alert settings must have permissions 600.')
-    config = json.loads(path.read_text(encoding='utf-8-sig'))
+    return validate_config(json.loads(path.read_text(encoding='utf-8-sig')))
+
+def validate_config(config):
     if not isinstance(config, dict) or config.get('format') != CONFIG_FORMAT:
         raise ValueError('Alert settings need "format": "' + CONFIG_FORMAT + '".')
     if set(config) - {'format', 'site_name', 'min_priority', 'alert_on_file_changes', 'email', 'webhook'}:

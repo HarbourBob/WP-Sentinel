@@ -1,6 +1,6 @@
 WP SENTINEL REVIEW - 17 NOVEMBER 2026
 
-Scope: the current 0.25.0-rc1 source at WP Sentinel/outputs/wp-sentinel.
+Included with WP Sentinel 0.26.0. Historical scope: the November release-candidate source at WP Sentinel/outputs/wp-sentinel.
 The chat's original Hosting Account folder no longer existed. This review used
 explicit source paths, disposable local sites and simulated services.
 No website connection, database connection, email or webhook was used.
@@ -9,8 +9,7 @@ Existing site evidence and quarantine contents were not inspected or modified.
 RESULT
 
 Reproducible defects were found and corrected. This is a local reviewed revision,
-not a guarantee that every feature works on every host. The release label remains
-0.25.0-rc1; package-manifest.json identifies the revised file contents.
+not a guarantee that every feature works on every host. The release label at the time remained unchanged; package-manifest.json identifies the revised file contents.
 Existing distribution ZIP files were not rebuilt and still contain the old code.
 
 CORRECTIONS

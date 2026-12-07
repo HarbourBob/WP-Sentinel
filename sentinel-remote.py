@@ -335,7 +335,16 @@ def write_timeline(run_dir):
         inventory = json.loads((run_dir / 'file-inventory.json').read_text(encoding='utf-8'))
         # The inventory came from the host, so it is checked before anything is built from it.
         timeline.fc.validate(inventory, inventory['site_root'])
-        timeline.write(timeline.build(inventory), run_dir)
+        result = timeline.build(inventory)
+        earlier = previous_run(run_dir.parent, run_dir.name)
+        if earlier:
+            try:
+                before = read_report(earlier).get('software') or {}
+                after = read_report(run_dir).get('software') or {}
+                result['version_changes'] = timeline.version_changes(before, after)
+            except (OSError, ValueError, TypeError, AttributeError, RuntimeError):
+                result['limitations'].append('Software versions could not be compared with the previous scan.')
+        timeline.write(result, run_dir)
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         return 'Could not build the timeline: ' + type(error).__name__
     return None
@@ -738,8 +747,9 @@ def read_review_records(site_dir):
             record = json.loads(path.read_text(encoding='utf-8'))
         except (OSError, ValueError):
             continue
-        if isinstance(record, dict) and record.get('format') == 'sentinel-review-1' and isinstance(record.get('created_utc'), str):
-            records.append(record)
+        batch = record.get('records') if isinstance(record, dict) and record.get('format') == 'sentinel-review-batch-1' else [record]
+        if isinstance(batch, list):
+            records.extend(r for r in batch if isinstance(r, dict) and r.get('format') == 'sentinel-review-1' and isinstance(r.get('created_utc'), str))
     return records
 
 def review_records_for(report, site_dir):
@@ -801,6 +811,55 @@ def record_review(args):
     print('This covers the file exactly as it is now. If it changes, it counts as a finding again.')
     print('Open the report: ' + str(render_view(run_dir)))
     return 0
+
+def review_list(run_dir):
+    run_dir = sealed_run(run_dir)
+    report = read_report(run_dir)
+    apply_reviews(report, review_records_for(report, run_dir.parent))
+    manage = load_module('manage')
+    entries = []
+    for finding in report['findings']:
+        if isinstance(finding, dict) and manage.reviewable(finding):
+            key = manage.finding_key(finding)
+            entries.append(dict(source=key[0], location=key[1], rule=key[2], sha256=finding['sha256'],
+                                decision='benign' if finding.get('review') else 'skip',
+                                note=(finding.get('review') or {}).get('note', '')))
+    return dict(format='sentinel-review-list-1', site=run_dir.parent.name, site_root=report.get('site_root'), entries=entries)
+
+
+def review_list_changes(run_dir, value):
+    current = review_list(run_dir)
+    if not isinstance(value, dict) or any(value.get(k) != current[k] for k in ('format', 'site', 'site_root')):
+        raise ValueError('Choose a review list exported for this site.')
+    if not isinstance(value.get('entries'), list):
+        raise ValueError('Expected a list of findings.')
+    manage = load_module('manage')
+    lookup = {manage.finding_key(f): f for f in current['entries']}
+    changes, skipped, seen = [], 0, set()
+    for entry in value['entries']:
+        if not isinstance(entry, dict) or entry.get('decision') not in ('skip', 'benign', 'withdraw'):
+            raise ValueError('Each entry needs a decision of skip, benign or withdraw.')
+        decision = entry['decision']
+        if decision == 'skip':
+            continue
+        key = manage.finding_key(entry)
+        match = lookup.get(key)
+        if not match or entry.get('sha256') != match['sha256']:
+            skipped += 1
+            continue
+        if key in seen:
+            raise ValueError('The list includes duplicate decisions for one finding.')
+        seen.add(key)
+        note = entry.get('note', '')
+        if not isinstance(note, str) or not 1 <= len(note.strip()) <= 2000:
+            raise ValueError('Add a note of 1 to 2000 characters for each decision.')
+        if (decision == 'withdraw' and match['decision'] == 'skip') or (decision == match['decision'] and note.strip() == match['note']):
+            continue
+        changes.append(dict(format='sentinel-review-1', site_root=current['site_root'], finding_key=list(key),
+                            sha256=match['sha256'], decision=decision, note=note.strip(), created_utc=now().isoformat(),
+                            source_report=str(run_dir / 'report.json')))
+    return changes, skipped
+
 
 def open_report(args):
     print('Open the report: ' + str(render_view(Path(os.path.abspath(args.run)))))

@@ -1,7 +1,10 @@
-WORDPRESS SENTINEL 0.25.0-rc1 - SCHEDULED CHECKS AND ALERTS
+WORDPRESS SENTINEL 0.26.0 - SCHEDULED CHECKS AND ALERTS
 
 Run checks on a schedule and hear about them only when something is new. Sentinel
-never installs a schedule itself: you add it, as shown below, and you can remove it.
+adds a schedule when you choose Schedule > Daily scan in the desktop window.
+Choose a time and optional email or webhook alerts, then Save daily schedule.
+Use Remove schedule for the same site to stop it. The commands below are for
+people who prefer to configure monitoring from a terminal.
 Nothing here changes website files or database records.
 
 RECOMMENDED: RUN FROM YOUR OWN COMPUTER

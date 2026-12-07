@@ -105,7 +105,7 @@ def build(report, vulns=None, timeline=None, scan_command=None, monitor_command=
     s = SECTIONS[6]
     add(s, 'rescan', 'Scan again within 24 hours, then again after a week, and compare.', ['Look at file changes and the timeline for files you did not change.'],
         commands=[scan_command] if scan_command else [])
-    add(s, 'monitor', 'Set up a daily scan with alerts.', ['Alerts fire only on new or changed findings and failed runs. See MONITORING.txt.'], commands=[monitor_command] if monitor_command else [])
+    add(s, 'monitor', 'Set up a daily scan with alerts.', ['In the desktop app, choose Schedule > Daily scan. Choose a local time and optional email or webhook alerts, then save. The command below runs one scan. MONITORING.txt covers command-line scheduling.'], commands=[monitor_command] if monitor_command else [])
     if timeline is not None:
         bulk = timeline.get('bulk_status_changes', [])
         add(s, 'timeline', 'Check the timeline for flagged files and bulk changes you cannot explain.',

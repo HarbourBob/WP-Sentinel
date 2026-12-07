@@ -111,6 +111,10 @@ timeline.json and timeline.html. sentinel-remote.py builds both automatically in
 run folder. timeline.json keeps the newest 5,000 entries; file-inventory.json still
 has every entry.
 
+Daily rows group modified entries by plugin and theme folder. Remote scans also list
+version changes observed since the previous scan when both version headers are
+available. These observations do not establish which process wrote a file.
+
 The page shows activity by day, so a burst of writes on one day stands out, bulk
 changes, the most recent entries, and flags. A bulk change is when more than 20 older
 files had their status changed within a minute of each other, such as a WordPress

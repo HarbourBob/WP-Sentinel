@@ -1,4 +1,4 @@
-WORDPRESS SENTINEL 0.25.0-rc1
+WORDPRESS SENTINEL 0.26.0
 
 BACK UP YOUR SITE FIRST, IF AT ALL POSSIBLE. Keep the backup away from the website.
 
@@ -10,7 +10,7 @@ WordPress and never runs site code.
 Scanning does not change website files or database records. Changes require
 explicit review and --apply; preview is the default.
 
-This is a release candidate for triage, not proof that a site is clean. A report
+This release helps you triage a site. A report
 with no findings does not mean no malware. Private stores do not isolate evidence
 from an attacker running as the hosting account, so keep independent off-account
 backups, and keep tools and evidence outside every public document root.
@@ -35,6 +35,15 @@ WHERE TO START
   DATABASE-INVENTORY.txt  Offline check of database backups.
   DATABASE-VERIFY.txt     Check a recorded database operation against live data.
   PACKAGE-CHECK.txt       Confirm an upload matches the release.
+
+WHAT IS NEW IN 0.26.0
+
+- Save and load named site configurations in both desktop editions.
+- Use Schedule > Daily scan to set up checks and optional email or webhook alerts.
+- Use Reviews / mark safe to export or import exact-content review decisions.
+- Open reports in a browser or copy the path. Timeline groups writes by plugin
+  and theme and lists observed version changes between remote scans.
+- Windows now packages and tests the files required for certificate-verified HTTPS.
 
 WHAT IS NEW IN 0.25
 

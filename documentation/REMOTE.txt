@@ -1,4 +1,4 @@
-WORDPRESS SENTINEL 0.25.0-rc1 — RUNNING FROM YOUR OWN COMPUTER
+WORDPRESS SENTINEL 0.26.0 — RUNNING FROM YOUR OWN COMPUTER
 
 sentinel-remote.py runs on your computer. It connects with ssh, uploads the scanner
 to a temporary folder on the host, runs it, copies the evidence back, removes the

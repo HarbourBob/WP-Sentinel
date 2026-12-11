@@ -63,6 +63,7 @@ You will then be presented with the WP Sentinel primary interface.
 
 
 To use the Command Line version of WP Sentinel:
+
 Download this repository, then upload the files to a `compat/wp-sentinel` folder beside
 your `public_html`, never inside it. Use binary transfer, because converting line endings
 makes the package check fail. The `tools` folder is not needed on the host.

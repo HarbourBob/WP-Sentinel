@@ -79,6 +79,10 @@ def make_plan(report_path, root, reviews_dir, output, priority='high', rules=(),
     for finding in report['findings']:
         if isinstance(finding, dict) and finding.get('source') == 'file':
             files.setdefault(str(finding.get('location', '')), []).append(finding)
+        elif isinstance(finding, dict) and finding.get('source') == 'software':
+            reason = ('you reviewed it as benign' if m.review_status(finding, reviews).startswith('Reviewed benign')
+                      else 'software needs a separate list: see Plugins and themes in the Windows Quarantine window')
+            skip(reason, str(finding.get('location', '')))
         elif isinstance(finding, dict) and finding.get('severity') in allowed:
             # Listed, not just counted, so it is clear these still need dealing with another way.
             what = str(finding.get('severity')) + ' ' + str(finding.get('rule', '')) + ' in ' + str(finding.get('location', ''))

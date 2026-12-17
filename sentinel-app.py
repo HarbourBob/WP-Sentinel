@@ -17,6 +17,7 @@ import re
 import subprocess
 import sys
 import threading
+import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 import webbrowser
@@ -54,6 +55,139 @@ def worker_command(action):
 # Runs one command in its own console window and keeps the window open, so its prompts can be answered.
 CONSOLE_STEP = "import subprocess,sys;print(sys.argv[1]+'\\n');r=subprocess.call(sys.argv[2:]);print('\\nFinished.' if r==0 else '\\nDid not finish (exit '+str(r)+').');input('Press Enter to close this window.')"
 
+class ScanProgress(ttk.Frame):
+    # Approximate shares of work, rescaled for the checks selected at launch.
+    stages = (
+        ('connect', 3, 'Connecting to the hosting account'),
+        ('prepare', 5, 'Preparing the scanner'),
+        ('files', 30, 'Inspecting website files'),
+        ('core', 8, 'Checking WordPress core files'),
+        ('database', 12, 'Inspecting the database'),
+        ('plugins', 16, 'Comparing plugins with WordPress.org'),
+        ('themes', 7, 'Comparing themes with WordPress.org'),
+        ('startup', 3, 'Checking startup files'),
+        ('report', 4, 'Generating the scan report'),
+        ('transfer', 5, 'Copying evidence to this computer'),
+        ('timeline', 3, 'Building the timeline and comparing scans'),
+        ('vulnerabilities', 2, 'Checking for known vulnerabilities'),
+        ('seal', 2, 'Sealing evidence and preparing the final report'),
+    )
+
+    def __init__(self, parent):
+        super().__init__(parent, padding=(0, 3, 0, 6))
+        self.active = False
+        self.columnconfigure(0, weight=1)
+        self.activity = ttk.Label(self, font=('Segoe UI', 10, 'bold'))
+        self.activity.grid(row=0, column=0, sticky='w')
+        self.percent = ttk.Label(self, font=('Segoe UI', 10, 'bold'))
+        self.percent.grid(row=0, column=1, sticky='e')
+        self.bar = tk.Canvas(self, height=9, width=1, highlightthickness=0, background='#dce4ec')
+        self.bar.grid(row=1, columnspan=2, sticky='ew', pady=4)
+        self.fill = self.bar.create_rectangle(0, 0, 0, 9, width=0)
+        self.pulse = self.bar.create_rectangle(0, 0, 0, 9, width=0, fill='#78b5ee')
+        self.bar.bind('<Configure>', lambda event: self.draw())
+        self.stats = ttk.Label(self)
+        self.stats.grid(row=2, column=0, sticky='w')
+        self.elapsed = ttk.Label(self)
+        self.elapsed.grid(row=2, column=1, sticky='e')
+
+    def begin(self, argv):
+        flags = {'core': '--core', 'plugins': '--plugins', 'themes': '--themes',
+                 'database': '--db-from-wp-config', 'startup': '--persistence'}
+        self.plan = {}
+        self.weight = 0
+        for stage, size, title in self.stages:
+            if stage not in flags or flags[stage] in argv:
+                self.plan[stage] = (self.weight, size, title)
+                self.weight += size
+        self.started = time.monotonic()
+        self.active = True
+        self.partial = self.cancelled = self.unverified = False
+        self.value = self.offset = 0
+        self.counts = {}
+        self.grid()
+        self.consume('WPS-PROGRESS connect 0 0')
+        self.tick()
+
+    def consume(self, line):
+        match = re.fullmatch(r'WPS-PROGRESS ([a-z]+) ([0-9]{1,9}) ([0-9]{1,9})', line.strip())
+        if not match:
+            return False
+        stage, done, total = match[1], int(match[2]), int(match[3])
+        if stage == 'partial':
+            self.partial = True
+            return True
+        if stage == 'unverified':
+            self.unverified = True
+            return True
+        if stage in ('pluginsempty', 'themesempty'):
+            stage = stage[:-5]
+            self.counts[stage] = '0 of 0'
+        if stage not in self.plan or (total and done > total):
+            return False
+        offset, size, title = self.plan[stage]
+        if offset < self.offset:
+            return True
+        self.offset = offset
+        self.stage_end = 100 * (offset + size) / self.weight
+        self.unknown = not total
+        self.value = max(self.value, min(99, int(100 * (offset + size * (done / total if total else 0)) / self.weight)))
+        if stage == 'files':
+            self.counts[stage] = f'{done:,}'
+        if stage in ('plugins', 'themes') and total:
+            self.counts[stage] = f'{done:,} of {total:,}'
+        if stage == 'core' and total:
+            title += f'   {done:,} of {total:,}'
+        self.activity.configure(text=title + '…', foreground='#15548d')
+        self.percent.configure(text=f'Estimated {self.value}%')
+        self.stats.configure(text='      '.join(label + '  ' + self.counts.get(key, '—')
+            for key, label in (('files', 'Files inspected'), ('plugins', 'Plugins checked'), ('themes', 'Themes checked'))
+            if key in self.plan))
+        self.bar.itemconfigure(self.fill, fill='#1769ad')
+        return True
+
+    def tick(self):
+        if self.active:
+            seconds = int(time.monotonic() - self.started)
+            self.elapsed.configure(text=f'Elapsed  {seconds // 3600:02}:{seconds // 60 % 60:02}:{seconds % 60:02}')
+            self.draw()
+
+    def draw(self):
+        if not hasattr(self, 'value'):
+            return
+        width = self.bar.winfo_width()
+        edge = width * self.value / 100
+        self.bar.coords(self.fill, 0, 0, edge, 9)
+        if self.active and self.unknown:
+            room = min(width - edge, max(55, width * self.stage_end / 100 - edge))
+            span = min(60, room / 3)
+            phase = abs((time.monotonic() - self.started) % 3 - 1.5) / 1.5
+            x = edge + (room - span) * phase
+            self.bar.coords(self.pulse, x, 0, x + span, 9)
+        else:
+            self.bar.coords(self.pulse, 0, 0, 0, 0)
+
+    def finish(self, code):
+        self.tick()
+        self.active = False
+        if self.cancelled or code not in (0, 3):
+            label, colour = ('Scan stopped', '#805000') if self.cancelled else ('Scan failed', '#b42318')
+            self.percent.configure(text='Incomplete')
+        else:
+            self.value = 100
+            self.percent.configure(text='100%')
+            if code == 3 or self.partial:
+                label, colour = 'Scan completed with incomplete checks', '#995900'
+            elif self.unverified:
+                label, colour = 'Scan completed with unverified software', '#147442'
+                self.stats.configure(text=self.stats['text'] + '     ·     No public copy for some items (see log)')
+            else:
+                label, colour = 'Scan completed successfully', '#147442'
+        self.activity.configure(text=label, foreground=colour)
+        self.bar.itemconfigure(self.fill, fill=colour)
+        self.draw()
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -74,6 +208,7 @@ class App:
         scheduling = tk.Menu(menu, tearoff=False)
         menu.add_cascade(label='Schedule', menu=scheduling)
         scheduling.add_command(label='Daily scan…', command=self.schedule)
+        menu.add_command(label='About', command=self.about)
         saved = self.load_settings()
         self.v = {name: tk.StringVar(value=saved.get(name, default)) for name, default in (
             ('user', ''), ('server', ''), ('port', '22'), ('key', ''), ('root', ''),
@@ -107,6 +242,7 @@ class App:
             ttk.Checkbutton(frame, text=label, variable=self.o[name]).grid(row=row, column=0, columnspan=3, sticky='w'); row += 1
         field('Wordfence key file', 'vuln_key', 'Optional: checks versions for known vulnerabilities. See VULNERABILITIES.txt', self.pick_vuln_key)
         field('Evidence folder', 'evidence', 'On this computer. Each scan is saved and sealed here', self.pick_evidence)
+        ttk.Button(frame, text='Site code…', command=self.site_code).grid(row=row-1, column=2, padx=(6, 0))
 
         buttons = ttk.Frame(frame)
         buttons.grid(row=row, column=0, columnspan=3, sticky='w', pady=(10, 4)); row += 1
@@ -144,11 +280,72 @@ class App:
 
         self.status = tk.StringVar(value='Fill in the connection, then press Test connection.')
         ttk.Label(frame, textvariable=self.status, font=('Segoe UI', 10, 'bold')).grid(row=row, column=0, columnspan=3, sticky='w'); row += 1
-        self.output = tk.Text(frame, height=14, wrap='word', font=('Consolas', 9), state='disabled')
+        self.progress = ScanProgress(frame)
+        self.progress.grid(row=row, column=0, columnspan=3, sticky='ew')
+        self.progress.grid_remove()
+        row += 1
+        self.output = tk.Text(frame, height=11, wrap='word', font=('Consolas', 9), state='disabled')
         self.output.grid(row=row, column=0, columnspan=3, sticky='nsew')
         frame.rowconfigure(row, weight=1)
         root.protocol('WM_DELETE_WINDOW', self.close)
         root.after(100, self.pump)
+
+    def about(self):
+        window = tk.Toplevel(self.root)
+        window.withdraw()
+        window.title('About WP Sentinel')
+        window.transient(self.root)
+        window.resizable(False, False)
+        navy, white, green = '#18365D', '#FFFFFF', '#087453'
+        window.configure(background=white)
+
+        def visit(url):
+            try:
+                if webbrowser.open_new(url):
+                    return
+            except (OSError, webbrowser.Error):
+                pass
+            messagebox.showwarning('About WP Sentinel', 'Could not open the browser. Visit ' + url, parent=window)
+
+        header = tk.Frame(window, bg=navy, padx=22, pady=17)
+        header.pack(fill='x')
+        scale = float(window.tk.call('tk', 'scaling')) * 0.75
+        shield = tk.Canvas(header, width=round(46 * scale), height=round(52 * scale),
+                           bg=navy, highlightthickness=0)
+        shield.pack(side='left', padx=(0, 15))
+        shield.create_polygon(23, 1, 44, 9, 43, 29, 36, 41, 23, 51, 10, 41, 3, 29, 2, 9, fill='#15966D')
+        shield.create_line(13, 25, 20, 32, 34, 17, fill=white, width=4 * scale, capstyle='round', joinstyle='round')
+        shield.scale('all', 0, 0, scale, scale)
+        tk.Label(header, text='WP Sentinel', bg=navy, fg=white, font=('Segoe UI', 18, 'bold')).pack(anchor='w')
+        credit = tk.Frame(header, bg=navy)
+        credit.pack(anchor='w')
+        tk.Label(credit, text=f'ver {sentinel.VERSION}  by', bg=navy, fg='#DAE7F5', font=('Segoe UI', 10)).pack(side='left')
+        author = tk.Button(credit, text='Robert Palmer', font=('Segoe UI', 10, 'underline'), cursor='hand2',
+                           bg=navy, fg='#88F0CB', activebackground=navy, activeforeground=white,
+                           relief='flat', bd=0, padx=3, pady=0, command=lambda: visit('https://madebyrobert.co.uk'))
+        author.pack(side='left')
+        tk.Label(window, text='Support / Feature Requests / Bug Reports', bg=white, fg=navy,
+                 font=('Segoe UI', 10, 'bold')).pack(padx=25, pady=(19, 10))
+        contact = tk.Button(window, text='Get in touch  ↗', font=('Segoe UI', 10, 'bold'), bg=green, fg=white,
+                            activebackground='#055E43', activeforeground=white, cursor='hand2', relief='flat',
+                            bd=0, padx=16, pady=5, command=lambda: visit('https://wp-sentinel.co.uk/#contact'))
+        contact.pack(pady=(0, 18))
+        footer = tk.Frame(window, bg='#F0F4F8', padx=15, pady=10)
+        footer.pack(fill='x')
+        tk.Label(footer, text='Copyright © - 2026 Robert Palmer', font=('Segoe UI', 9),
+                 bg='#F0F4F8', fg='#425773').pack(side='left')
+        close = ttk.Button(footer, text='Close', command=window.destroy, width=8)
+        close.pack(side='right', padx=(16, 0))
+        window.bind('<Escape>', lambda event: window.destroy())
+        for button in (author, contact, close):
+            button.bind('<Return>', lambda event: event.widget.invoke())
+        window.update_idletasks()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - window.winfo_reqwidth()) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - window.winfo_reqheight()) // 2
+        window.geometry(f'+{x}+{y}')
+        window.deiconify()
+        window.grab_set()
+        close.focus_set()
 
     # Settings hold paths and names only, never keys or passwords.
     def load_settings(self):
@@ -267,14 +464,17 @@ class App:
 
     def pump(self):
         try:
-            while True:
+            # Keep the clock and Stop button responsive during bursts of output.
+            for _ in range(200):
                 kind, value = self.lines.get_nowait()
                 if kind == 'line':
-                    self.write(value)
+                    if not self.progress.active or not self.progress.consume(value):
+                        self.write(value)
                 else:
                     self.finished(value)
         except queue.Empty:
             pass
+        self.progress.tick()
         self.root.after(100, self.pump)
 
     def run(self, argv, title, done=None, view=None):
@@ -284,6 +484,8 @@ class App:
             messagebox.showinfo('WP Sentinel', 'Something is already running. Wait for it to finish, or press Stop.')
             return
         self.view = view or self
+        if self.view is self and '--progress' not in argv:
+            self.progress.grid_remove()
         self.view.output.configure(state='normal')
         self.view.output.delete('1.0', 'end')
         self.view.output.configure(state='disabled')
@@ -310,6 +512,8 @@ class App:
 
     def finished(self, code):
         self.process = None
+        if self.progress.active:
+            self.progress.finish(code)
         for window in self.views():
             for b in window.busy_buttons:
                 b.configure(state='normal')
@@ -325,6 +529,8 @@ class App:
     def stop(self, question=None):
         if self.process and messagebox.askyesno('WP Sentinel', question or 'Stop now? A scan stopped part way can leave its temporary folder on the server. '
                                                 'Its name starts with .sentinel-run- in your home folder there; you can delete it.'):
+            if self.progress.active:
+                self.progress.cancelled = True
             self.process.terminate()
 
     def close(self):
@@ -426,23 +632,26 @@ class App:
         return argv
 
     def scan(self):
+        if self.process:
+            return
         s = self.settings()
         argv = self.scan_arguments(s) if s else None
         if not argv:
             return
         def done(code):
-            if code == 0:
-                self.status.set('Scan finished and sealed. Opening the report.')
+            if self.progress.cancelled:
+                self.status.set('Scan stopped. See the activity log below.')
+            elif code == 0:
+                self.status.set('Report sealed. See the log for incomplete checks.' if self.progress.partial else 'Report sealed. Opening the report.')
                 self.open_page('report.html')
             elif code == 3:
-                # Finished and sealed, but something could not be checked in full. That is usual:
-                # premium and custom plugins and themes have no public copy to compare with.
-                self.status.set('Scan finished and sealed. Some checks could not be completed, such as plugins with no public copy '
-                                'to compare with: see "Coverage and limitations" in the report. Opening the report.')
+                self.status.set('Report sealed. See “Coverage and limitations” in the report for details.')
                 self.open_page('report.html')
             else:
                 self.status.set('The scan did not finish (exit ' + str(code) + '). See the messages below.')
-        self.run(argv, 'Scanning (this can take several minutes)', done)
+        argv.append('--progress')
+        self.progress.begin(argv)
+        self.run(argv, 'Scan in progress', done)
 
     def schedule(self):
         settings = self.settings()
@@ -464,7 +673,11 @@ class App:
         s = self.settings()
         if not s:
             return None
-        site_dir = remote.site_directory(self.evidence(), s['target'], s['root'])
+        try:
+            site_dir = remote.site_directory(self.evidence(), s['target'], s['root'])
+        except (ValueError, OSError) as error:
+            messagebox.showerror('Evidence folder', str(error))
+            return None
         runs = sorted(p for p in site_dir.glob('*') if p.is_dir() and remote.RUN_FOLDER.fullmatch(p.name) and (p / 'report.html').is_file()) if site_dir.is_dir() else []
         if not runs:
             messagebox.showinfo('WP Sentinel', 'No finished scan of this site was found in the evidence folder.')
@@ -533,7 +746,31 @@ class App:
         if not (run_dir / 'EVIDENCE.json').is_file():
             messagebox.showinfo('WP Sentinel', 'The latest scan was not sealed, so it cannot be used for this. Scan again.')
             return
-        self.windows[kind] = ReviewWindow(self, run_dir) if kind == 'reviews' else ListWindow(self, s, run_dir, kind)
+        self.windows[kind] = ReviewWindow(self, run_dir, s) if kind == 'reviews' else ListWindow(self, s, run_dir, kind)
+
+    def site_code(self):
+        if self.process or self.windows:
+            messagebox.showinfo('Site code', 'Finish the current operation and close the site windows first.')
+            return
+        s = self.settings()
+        if not s:
+            return
+        try:
+            parent = self.evidence()
+            folder = remote.site_directory(parent, s['target'], s['root'])
+            base = remote.site_basename(s['target'], s['root'])
+            code = simpledialog.askstring('Site code', f"{s['target']}\n{s['root']}\n\n"
+                f"Enter a short code for this site's evidence folder, e.g. GRS.\nExample: GRS__{base}\n\n"
+                'This renames the local folder with its history. Leave blank to remove the code.\n'
+                'If a daily scan uses an older Sentinel version, resave its schedule in this version.',
+                initialvalue=folder.name[:-len(base)-2] if folder.name != base else '', parent=self.root)
+            if code is None:
+                return
+            folder = remote.label_site(parent, s['target'], s['root'], code.strip())
+            self.last_page = None
+            self.status.set('Site evidence folder: ' + folder.name)
+        except (ValueError, OSError) as error:
+            messagebox.showerror('Site code', str(error))
 
     def open_evidence(self):
         folder = self.evidence()
@@ -674,7 +911,7 @@ class ListWindow:
                       'Findings you have marked as reviewed are left out, so review the ones that are yours first.').pack(side='left', padx=(0, 12))
         else:
             ttk.Label(make, wraplength=640, justify='left', text='For the best list, the scan should compare WordPress core files, plugins and themes with '
-                      'official copies. Premium plugins and themes have no public copy, so they are left out.').pack(side='left', padx=(0, 12))
+                      'official copies. For files already moved out, open the Quarantined tab below.').pack(side='left', padx=(0, 12))
         button(make, 'Make a list', self.make_list)
 
         chooser = ttk.Frame(frame)
@@ -734,6 +971,53 @@ class ListWindow:
         button(row, 'Check', self.check_back)
         self.back_button = button(row, w['undo_button'], self.put_back)
 
+        if kind == 'quarantine':
+            panel = ttk.Frame(self.tabs, padding=8)
+            self.tabs.add(panel, text='Plugins and themes')
+            ttk.Label(panel, wraplength=800, text='Choose one unverified plugin or theme from the latest scan. '
+                      'Making a list changes nothing. Moving its files can disable features or break the site. '
+                      'Check your backup and switch away from an active theme first.').pack(anchor='w', pady=(0, 6))
+            row = ttk.Frame(panel)
+            row.pack(side='bottom', fill='x', pady=(6, 0))
+            button(row, 'Make a list for the selected item', self.make_component_list)
+            button(row, 'Refresh', self.refresh_components)
+            self.component_note = tk.StringVar()
+            ttk.Label(row, textvariable=self.component_note).pack(side='left')
+            self.components = ttk.Treeview(panel, columns=('path', 'state'), show='headings', selectmode='browse', height=7)
+            self.components.heading('path', text='Unverified plugin or theme', anchor='w')
+            self.components.heading('state', text='Review status', anchor='w')
+            self.components.column('path', width=450)
+            scroll = ttk.Scrollbar(panel, command=self.components.yview)
+            self.components.configure(yscrollcommand=scroll.set)
+            scroll.pack(side='right', fill='y')
+            self.components.pack(fill='both', expand=True)
+            self.refresh_components()
+        if kind in ('quarantine', 'replace'):
+            panel = self.saved_tab = ttk.Frame(self.tabs, padding=8)
+            self.tabs.add(panel, text='Quarantined')
+            ttk.Label(panel, wraplength=800, text='Saved quarantine lists for this site, newest first. The same folder can appear more than once. '
+                      'Choose the date you want. Restoring brings back the original files, including any malware. '
+                      'A trusted ZIP supplies replacement files instead.').pack(anchor='w', pady=(0, 6))
+            row = ttk.Frame(panel)
+            row.pack(side='bottom', fill='x', pady=(6, 0))
+            if kind == 'quarantine':
+                button(row, 'Select for restoration', self.select_restore)
+            else:
+                button(row, 'Check WordPress.org', self.make_quarantine_copy)
+            button(row, 'Use trusted ZIP...', lambda: self.make_quarantine_copy(True))
+            button(row, 'Refresh', self.refresh_quarantine)
+            self.quarantine_note = tk.StringVar()
+            ttk.Label(panel, textvariable=self.quarantine_note, wraplength=800).pack(side='bottom', anchor='w')
+            self.removed = ttk.Treeview(panel, columns=('count', 'when'), selectmode='browse', height=7)
+            for key, text, width in (('#0', 'Quarantined file or folder', 510), ('count', 'Files', 60), ('when', 'List created', 175)):
+                self.removed.heading(key, text=text, anchor='w')
+                self.removed.column(key, width=width, stretch=key == '#0')
+            scroll = ttk.Scrollbar(panel, command=self.removed.yview)
+            self.removed.configure(yscrollcommand=scroll.set)
+            scroll.pack(side='right', fill='y')
+            self.removed.pack(fill='both', expand=True)
+            self.tabs.bind('<<NotebookTabChanged>>', self.refresh_saved_tab)
+            self.refresh_quarantine()
         self.status = tk.StringVar(value='Make a list, or choose one you made before.')
         ttk.Label(frame, textvariable=self.status, font=('Segoe UI', 10, 'bold'), wraplength=820, justify='left').grid(row=6, column=0, sticky='w', pady=(8, 2))
         self.output = tk.Text(frame, height=9, wrap='word', font=('Consolas', 9), state='disabled')
@@ -748,6 +1032,9 @@ class ListWindow:
         if self.choices:
             self.load(self.choices[0])
         self.refresh()
+        if getattr(self, 'quarantine_rows', None):
+            self.tabs.select(self.saved_tab)
+            self.status.set('Select a saved quarantine entry below. Making a new list is unnecessary for recovery.')
 
     def tree(self, parent, columns, toggle):
         """A list whose first column holds tick boxes. Pictures can only go in a list's own
@@ -891,7 +1178,120 @@ class ListWindow:
         """Files to undo, or none to mean every file the list has changed."""
         return [] if self.back_chosen == self.back_seen else sorted(self.back_chosen)
 
-    def make_list(self):
+    def refresh_components(self):
+        self.components.delete(*self.components.get_children())
+        self.component_rows = {}
+        try:
+            report = remote.read_report(self.run_dir)
+            remote.apply_reviews(report, remote.review_records_for(report, self.run_dir.parent))
+            for finding in report['findings']:
+                if finding.get('source') != 'software' or finding.get('rule') not in ('unverified-plugin', 'unverified-theme'):
+                    continue
+                state = ('Marked safe' if finding.get('review') else 'Incomplete scan' if not finding.get('sha256')
+                         else 'Changed since review' if finding.get('review_changed') else 'Needs review')
+                item = self.components.insert('', 'end', values=(remote.clean(finding['location']), state))
+                self.component_rows[item] = finding
+            count = len(self.component_rows)
+            self.tabs.tab(2, text=f'Plugins and themes ({count})')
+            self.component_note.set('' if count else 'No unverified plugins or themes in this scan.')
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.component_note.set(remote.clean(str(exc), 70))
+
+    def make_component_list(self):
+        selected = self.components.selection()
+        if not selected:
+            self.component_note.set('Select one plugin or theme first.')
+            return
+        finding = self.component_rows[selected[0]]
+        if finding.get('review'):
+            self.component_note.set('Withdraw the safe review in Reviews first.')
+        elif not finding.get('sha256'):
+            self.component_note.set('Incomplete scan. Check the scan limitations first.')
+        else:
+            self.make_list(finding['location'])
+
+    def refresh_saved_tab(self, event):
+        if self.tabs.select() == str(self.saved_tab):
+            self.refresh_quarantine()
+        elif self.kind == 'quarantine' and self.tabs.index('current') == 2:
+            self.refresh_components()
+
+    def select_restore(self):
+        selected = self.removed.selection()
+        if not selected or selected[0] not in self.quarantine_rows:
+            self.quarantine_note.set('Select a folder or file to restore first.')
+            return
+        name, group, target, path = self.quarantine_rows[selected[0]]
+        folder = self.lists / name
+        try:
+            groups = remote.quarantined_groups(self.run_dir.parent, self.s['target'], self.s['root'])
+            events = groups[(name, group)]['files']
+            chosen = {e['path'] for e in events if path is None or e['path'] == path}
+            if not chosen or not (folder / 'plan.txt').is_file():
+                raise ValueError('The selected files or their plan are unavailable.')
+            self.load(folder)
+            self.back_chosen = chosen & self.back_seen
+            self.refresh()
+        except (KeyError, OSError, ValueError, TypeError):
+            self.quarantine_note.set('Cannot load this saved list. Refresh and check the saved evidence.')
+            return
+        self.tabs.select(1)
+        self.status.set(f'{len(self.back_chosen)} files selected from {stamp_text(name)}. Press Check to verify the stored originals on the host.')
+
+    def refresh_quarantine(self):
+        self.removed.delete(*self.removed.get_children())
+        self.quarantine_rows = {}
+        try:
+            groups = remote.quarantined_groups(self.run_dir.parent, self.s['target'], self.s['root'])
+            count = sum(len(row['files']) for row in groups.values())
+            self.tabs.tab(self.saved_tab, text=f'Quarantined ({len(groups)})')
+            for (name, group), row in groups.items():
+                parent = self.removed.insert('', 'end', text=remote.clean(group), values=(len(row['files']), stamp_text(name)))
+                self.quarantine_rows[parent] = (name, group, row['target'], None)
+                if row['target']:
+                    for event in row['files']:
+                        child = self.removed.insert(parent, 'end', text=remote.clean(event['path'][len(group)+1:]))
+                        self.quarantine_rows[child] = (name, group, row['target'], event['path'])
+            self.quarantine_note.set('These entries come from all saved lists. Select a folder or expand it to choose one file.'
+                                     if count else 'No files remain in quarantine according to the saved receipts for this site.')
+        except (OSError, ValueError, TypeError) as exc:
+            self.quarantine_note.set('Could not read quarantine receipts. ' + remote.clean(str(exc)))
+
+    def make_quarantine_copy(self, use_zip=False):
+        selected = self.removed.selection()
+        if not selected or selected[0] not in self.quarantine_rows:
+            self.quarantine_note.set('Select a file or folder first.')
+            return
+        name, group, target, path = self.quarantine_rows[selected[0]]
+        options = ['--from-quarantine', name, group]
+        if path:
+            options += ['--quarantined-file', path]
+        if use_zip:
+            if not target:
+                self.quarantine_note.set('A trusted ZIP can only be used for a plugin or theme folder.')
+                return
+            archive = filedialog.askopenfilename(parent=self.top, title='Choose a trusted ZIP for ' + group,
+                                                 filetypes=[('ZIP archives', '*.zip')])
+            if not archive:
+                return
+            if not messagebox.askyesno('WP Sentinel', f'Upload {Path(archive).name} to your hosting account to prepare a list for {group}?\n\n'
+                    'Sentinel cannot verify the publisher. Use a trusted copy of the same release. No website files change during this step.',
+                    parent=self.top, default='no'):
+                return
+            options += ['--trusted-zip', archive]
+        window = self
+        if self.kind == 'quarantine':
+            window = self.app.windows.get('replace')
+            if window is None:
+                window = self.app.windows['replace'] = ListWindow(self.app, self.s, self.run_dir, 'replace')
+            if window.run_dir != self.run_dir or window.s != self.s:
+                self.quarantine_note.set('Close the other Clean Copies window and try again for this site.')
+                return
+            window.top.deiconify()
+            window.top.lift()
+        window.make_list(copy_options=options)
+
+    def make_list(self, component=None, copy_options=()):
         def done(code):
             self.fill_choices()
             if code == 0 and self.choices:
@@ -899,6 +1299,10 @@ class ListWindow:
                 self.tabs.select(0)
                 entries = self.read()[0]
                 left = self.skipped_rows()
+                if copy_options and not entries and left:
+                    self.status.set('No replacements prepared. ' + remote.clean(left[0][0], 240))
+                    self.tabs.select(self.saved_tab)
+                    return
                 database = sum(reason.startswith('database') for reason, _ in left)
                 note = (f' {len(left)} findings were left out' + (f', {database} of them in the database, which this cannot change' if database else '')
                         + ': see What was left out.') if left else ''
@@ -912,7 +1316,10 @@ class ListWindow:
             else:
                 self.status.set('The list was not made. See the messages below.')
         argv = self.command(self.steps['make'], '--run', str(self.run_dir))
-        if self.kind == 'quarantine':
+        argv.extend(copy_options)
+        if component:
+            argv += ['--component', component]
+        elif self.kind == 'quarantine':
             argv += ['--priority', self.priority.get()] + (['--include-critical'] if self.critical.get() else [])
         self.app.run(argv, 'Making a list. Nothing on the website changes' + (' (clean copies are downloaded on the server, which can take a minute)' if self.kind == 'replace' else ''),
                      done, view=self)
@@ -931,6 +1338,16 @@ class ListWindow:
         rows = self.skipped_rows()
         window = tk.Toplevel(self.top)
         window.title('Left out of this list')
+        folder = self.folder
+        bar = ttk.Frame(window, padding=8)
+        bar.pack(fill='x')
+        path_box = ttk.Entry(bar, state='readonly', width=80)
+        path_box.configure(state='normal')
+        path_box.insert(0, str(folder / 'skipped.txt'))
+        path_box.configure(state='readonly')
+        path_box.pack(side='left', fill='x', expand=True)
+        ttk.Button(bar, text='Open list folder', command=lambda: os.startfile(folder) if os.name == 'nt'
+                   else webbrowser.open(folder.as_uri())).pack(side='left', padx=6)
         text = tk.Text(window, width=110, height=24, wrap='word', font=('Consolas', 9))
         text.pack(fill='both', expand=True, padx=8, pady=8)
         text.insert('end', 'These findings are not in the list. They may still need dealing with.\n\n' if rows else 'Nothing was left out.\n')
@@ -1154,10 +1571,30 @@ class ScheduleWindow:
             messagebox.showerror('Daily scan', str(error), parent=self.top)
 
 
+REVIEW_FILTERS = ('All findings', 'JPEG images', 'ZIPs in uploads', 'Error logs')
+
+
+def review_matches(finding, group, query, where):
+    path = str(finding.get('location', '')).casefold()
+    if group != REVIEW_FILTERS[0]:
+        if finding.get('source') != 'file':
+            return False
+        if group == 'JPEG images' and not path.endswith(('.jpg', '.jpeg')):
+            return False
+        if group == 'ZIPs in uploads' and not (path.startswith('wp-content/uploads/') and path.endswith('.zip')):
+            return False
+        if group == 'Error logs' and not re.fullmatch(r'(?:php[-_.]?)?error[-_.]?log(?:\.\d+)?(?:\.gz)?', path.split('/')[-1]):
+            return False
+    return query.strip().casefold() in ' '.join((path, str(where), str(finding.get('rule', '')))).casefold()
+
+
 class ReviewWindow:
     """Mark findings in the latest scan that you checked and found harmless, or withdraw that.
     Reviews are kept on this computer and cover each file exactly as scanned. See documentation/APP.txt."""
-    def __init__(self, app, run_dir):
+    def __init__(self, app, run_dir, settings=None):
+        self.settings = settings
+        self.preview_busy = False
+        self.preview_generation = 0
         self.app, self.run_dir = app, run_dir
         self.top = top = tk.Toplevel(app.root)
         top.title('WP Sentinel: reviews')
@@ -1169,11 +1606,25 @@ class ReviewWindow:
                   'security file your host added. It is then counted apart in the report and left out of Quarantine and Clean copies lists. '
                   'A review covers the file exactly as it is in this scan: if the file changes, it counts as a finding again. '
                   'Reviews are kept on this computer.').pack(anchor='w', pady=(0, 4))
-        ttk.Label(frame, text='Latest scan, ' + stamp_text(run_dir.name) + '. Click a finding, then a button.', foreground='#666').pack(anchor='w', pady=(0, 6))
+        ttk.Label(frame, text='Latest scan, ' + stamp_text(run_dir.name) + '. Ctrl-click individual findings or Shift-click a range. Check the contents before marking a group.', foreground='#666').pack(anchor='w', pady=(0, 6))
+        self.manage = remote.load_module('manage')
+        filters = ttk.Frame(frame)
+        filters.pack(fill='x', pady=(0, 6))
+        self.group = ttk.Combobox(filters, values=REVIEW_FILTERS, state='readonly', width=18)
+        self.group.current(0)
+        self.group.pack(side='left')
+        self.group.bind('<<ComboboxSelected>>', lambda event: self.filter_rows())
+        ttk.Label(filters, text='Search path or rule').pack(side='left', padx=6)
+        self.query = tk.StringVar()
+        ttk.Entry(filters, textvariable=self.query, width=20).pack(side='left', fill='x', expand=True)
+        self.query.trace_add('write', lambda *_: self.filter_rows())
+        ttk.Button(filters, text='Select unreviewed', command=lambda: self.select_visible(False)).pack(side='left', padx=6)
+        ttk.Button(filters, text='Select reviewed', command=lambda: self.select_visible(True)).pack(side='left')
+        ttk.Button(filters, text='Clear selection', command=lambda: self.tree.selection_set(())).pack(side='left', padx=(6, 0))
         box = ttk.Frame(frame)
         box.pack(fill='both', expand=True)
         columns = (('number', '#', 40), ('priority', 'Priority', 70), ('path', 'Where', 360), ('rule', 'Found by', 170), ('status', 'Review', 240))
-        self.tree = ttk.Treeview(box, columns=[c[0] for c in columns], show='headings', height=12, selectmode='browse')
+        self.tree = ttk.Treeview(box, columns=[c[0] for c in columns], show='headings', height=12, selectmode='extended')
         for name, heading, width in columns:
             self.tree.heading(name, text=heading, anchor='w')
             self.tree.column(name, width=width, stretch=name in ('path', 'status'), anchor='w')
@@ -1195,13 +1646,23 @@ class ReviewWindow:
         listrow.pack(fill='x', pady=(6, 0))
         ttk.Button(listrow, text='Export review list…', command=self.export_list).pack(side='left')
         ttk.Button(listrow, text='Import review list…', command=self.import_list).pack(side='left', padx=6)
+        self.preview_button = ttk.Button(listrow, text='Preview file via SSH', command=self.preview)
+        self.preview_button.pack(side='left', padx=6)
         self.show_info = tk.BooleanVar(value=False)
-        ttk.Checkbutton(row, text='Show info findings', variable=self.show_info, command=self.refresh).pack(side='left', padx=(12, 0))
+        ttk.Checkbutton(row, text='Show info findings', variable=self.show_info, command=self.filter_rows).pack(side='left', padx=(12, 0))
+        self.count = ttk.Label(listrow)
+        self.count.pack(side='right')
         self.status = tk.StringVar()
         ttk.Label(frame, textvariable=self.status, font=('Segoe UI', 10, 'bold'), wraplength=820, justify='left').pack(anchor='w', pady=(8, 0))
         # What the chosen finding is, in plain words, to help decide before marking it.
-        self.detail = tk.Text(frame, height=7, wrap='word', font=('Segoe UI', 10), state='disabled', relief='flat', background=top.cget('background'))
-        self.detail.pack(fill='x', pady=(6, 0))
+        detail_row = ttk.Frame(frame)
+        detail_row.pack(fill='x', pady=(6, 0))
+        self.detail = tk.Text(detail_row, height=11, wrap='word', font=('Segoe UI', 10), state='disabled', relief='flat', background=top.cget('background'))
+        detail_scroll = ttk.Scrollbar(detail_row, command=self.detail.yview)
+        detail_scroll.pack(side='right', fill='y')
+        self.detail.configure(yscrollcommand=detail_scroll.set)
+        self.detail.pack(fill='x', expand=True)
+        self.detail.tag_configure('code', font=('Consolas', 10))
         self.detail.tag_configure('head', font=('Segoe UI', 10, 'bold'))
         self.detail.tag_configure('warn', foreground='#9a5b00')
         top.protocol('WM_DELETE_WINDOW', self.close)
@@ -1214,48 +1675,114 @@ class ReviewWindow:
     def findings(self):
         """(number, finding) for each finding in the scan, with its review state applied."""
         report = remote.read_report(self.run_dir)
+        self.site_root = report.get('site_root')
         remote.apply_reviews(report, remote.review_records_for(report, self.run_dir.parent))
         return [(number, finding) for number, finding in enumerate(report['findings'], 1) if isinstance(finding, dict)]
 
     def refresh(self):
-        self.tree.delete(*self.tree.get_children())
+        self.rows = {}
         try:
-            rows = self.findings()
+            self.rows = dict(self.findings())
         except (OSError, RuntimeError) as error:
             self.status.set('The scan could not be read: ' + str(error))
-            return
-        manage = remote.load_module('manage')
-        for number, finding in rows:
+        self.filter_rows()
+
+    def filter_rows(self):
+        self.tree.delete(*self.tree.get_children())
+        group, query = self.group.get(), self.query.get()
+        for number, finding in self.rows.items():
             if finding.get('severity') == 'info' and not self.show_info.get():
+                continue
+            where = sentinel.describe_database_finding(finding).get('where') or finding.get('location', '')
+            if not review_matches(finding, group, query, where):
                 continue
             if finding.get('review'):
                 state = 'Reviewed: ' + remote.clean(finding['review'].get('note', ''), 120)
             elif finding.get('review_changed'):
                 state = 'Changed since your review: look again'
-            elif not manage.reviewable(finding):
+            elif not self.manage.reviewable(finding):
                 state = 'Cannot be reviewed (no content fingerprint)'
             else:
                 state = 'Not reviewed'
-            where = sentinel.describe_database_finding(finding).get('where') or finding.get('location', '')
             self.tree.insert('', 'end', iid=str(number), values=(number, remote.clean(finding.get('severity', ''), 20), remote.clean(where),
                                                                   remote.clean(finding.get('rule', ''), 80), state))
         self.refresh_buttons()
 
-    def selected(self):
-        """The chosen finding's number and the finding, or (None, None)."""
-        chosen = self.tree.selection()
-        if not chosen:
-            return None, None
-        number = int(chosen[0])
-        return number, dict(self.findings())[number]
+    def select_visible(self, reviewed):
+        chosen = []
+        for item in self.tree.get_children():
+            finding = self.rows[int(item)]
+            if self.manage.reviewable(finding) and bool(finding.get('review')) == reviewed:
+                chosen.append(item)
+        self.tree.selection_set(chosen)
+        self.status.set('' if chosen else 'No matching findings are available for this action.')
+        if chosen:
+            self.tree.focus(chosen[0])
+            self.tree.see(chosen[0])
+
+    def selected(self, reviewed):
+        return [(int(i), self.rows[int(i)]) for i in self.tree.selection()
+                if self.manage.reviewable(self.rows[int(i)]) and bool(self.rows[int(i)].get('review')) == reviewed]
 
     def refresh_buttons(self):
-        number, finding = self.selected()
-        manage = remote.load_module('manage')
-        can_mark = bool(finding) and manage.reviewable(finding) and not finding.get('review')
-        self.mark_button.configure(state='normal' if can_mark else 'disabled')
-        self.withdraw_button.configure(state='normal' if finding and finding.get('review') else 'disabled')
-        self.show_detail(finding)
+        self.preview_generation += 1
+        chosen = self.tree.selection()
+        self.update_preview_button()
+        pending, reviewed = len(self.selected(False)), len(self.selected(True))
+        unavailable = len(chosen) - pending - reviewed
+        self.count.configure(text=f'{len(chosen)} selected of {len(self.tree.get_children())} shown'
+                             + (f'  ·  {unavailable} without a fingerprint' if unavailable else ''))
+        self.mark_button.configure(state='normal' if pending else 'disabled',
+                                   text=f'Mark {pending} as reviewed…' if pending > 1 else 'Mark as reviewed…')
+        self.withdraw_button.configure(state='normal' if reviewed else 'disabled',
+                                       text=f'Withdraw {reviewed} reviews…' if reviewed > 1 else 'Withdraw review')
+        focus = self.tree.focus()
+        self.show_detail(self.rows[int(focus if focus in chosen else chosen[0])] if chosen else None)
+
+    def update_preview_button(self):
+        chosen = self.tree.selection()
+        enabled = self.settings and len(chosen) == 1 and remote.previewable(self.rows[int(chosen[0])])
+        self.preview_button.configure(state='normal' if enabled and not self.preview_busy else 'disabled',
+                                      text='Reading file…' if self.preview_busy else 'Preview file via SSH')
+
+    def preview(self):
+        chosen = self.tree.selection()
+        if self.preview_busy or len(chosen) != 1 or not self.settings:
+            return
+        number = int(chosen[0])
+        finding = self.rows[number]
+        if not remote.previewable(finding):
+            return
+        self.preview_busy = True
+        self.update_preview_button()
+        generation = self.preview_generation
+        result = queue.Queue()
+
+        def read():
+            try:
+                result.put((True, remote.file_preview(self.run_dir, self.settings, number, finding['sha256'])))
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError, KeyError, TypeError) as error:
+                result.put((False, remote.clean(error, 350)))
+
+        def display():
+            try:
+                ok, text = result.get_nowait()
+            except queue.Empty:
+                self.top.after(100, display)
+                return
+            self.preview_busy = False
+            self.update_preview_button()
+            if self.preview_generation != generation or self.tree.selection() != chosen:
+                return
+            self.show_detail(finding)
+            self.detail.configure(state='normal')
+            self.detail.insert('end', 'File preview · matches the scan · keep log contents private\n' if ok else 'Preview unavailable\n', 'head')
+            self.detail.insert('end', text, 'code' if ok else 'warn')
+            self.detail.configure(state='disabled')
+            self.detail.see('end')
+
+        threading.Thread(target=read, daemon=True).start()
+        self.top.after(100, display)
 
     def show_detail(self, finding):
         """The chosen finding explained: why it was flagged, where it is and, for scripts, what they are."""
@@ -1311,25 +1838,56 @@ class ReviewWindow:
             return False
         return True
 
+    def save_selected(self, rows, decision, note):
+        if len(rows) == 1:
+            return self.record(*rows[0], decision, note)
+        try:
+            # Recheck the seal and each fingerprint once, before saving the whole selection.
+            entries = {}
+            for number, finding in rows:
+                key = self.manage.finding_key(finding)
+                entries[key] = dict(source=key[0], location=key[1], rule=key[2],
+                                    sha256=finding['sha256'], decision=decision, note=note)
+            value = dict(format='sentinel-review-list-1', site=self.run_dir.parent.name,
+                         site_root=self.site_root, entries=list(entries.values()))
+            changes, skipped = remote.review_list_changes(self.run_dir, value)
+            if skipped or len(changes) != len(entries):
+                raise ValueError('The findings or their reviews changed. Reopen Reviews and select them again.')
+            folder = self.run_dir.parent / 'review-notes'
+            folder.mkdir(mode=0o700, exist_ok=True)
+            desktop.save_json(folder / (os.urandom(16).hex() + '.json'), dict(format='sentinel-review-batch-1', records=changes))
+        except (OSError, ValueError, RuntimeError) as error:
+            messagebox.showwarning('WP Sentinel', 'Nothing was recorded: ' + str(error), parent=self.top)
+            return False
+        return True
+
     def mark(self):
-        number, finding = self.selected()
-        if not finding:
+        rows = self.selected(False)
+        if not rows:
             return
-        note = simpledialog.askstring('Mark as reviewed', f'{remote.clean(finding.get("location", ""))}\n\nWhat did you check, and why is it harmless?\n'
-                                      'For example: SiteGround Security folder protection, added by the plugin.', parent=self.top)
+        summary = remote.clean(rows[0][1]['location']) if len(rows) == 1 else (
+            f'Mark {len(rows)} findings as reviewed with the same note?\n'
+            + '\n'.join(remote.clean(f.get('location', ''), 90) for _, f in rows[:5])
+            + (f'\n…and {len(rows) - 5} more' if len(rows) > 5 else '')
+            + '\n\nOnly continue if you checked each one. A file extension alone cannot establish safety.')
+        note = simpledialog.askstring('Mark as reviewed', summary + '\n\nWhat did you check, and why is it harmless?', parent=self.top)
         if note is None:
             return
         if not note.strip():
             messagebox.showinfo('WP Sentinel', 'A short note is needed, so you know later why it was marked.', parent=self.top)
             return
-        if self.record(number, finding, 'benign', note):
-            self.status.set('Marked as reviewed. Open the report to see it counted apart.')
+        if self.save_selected(rows, 'benign', note):
+            self.status.set(f'Marked {len(rows)} as reviewed. Open the report to see the updated counts.')
             self.refresh()
 
     def withdraw(self):
-        number, finding = self.selected()
-        if finding and self.record(number, finding, 'withdraw', 'Review withdrawn'):
-            self.status.set('Review withdrawn. The finding counts again.')
+        rows = self.selected(True)
+        if not rows:
+            return
+        if len(rows) > 1 and not messagebox.askyesno('Withdraw reviews', f'Withdraw {len(rows)} reviews? These findings will count again.', parent=self.top, default='no'):
+            return
+        if self.save_selected(rows, 'withdraw', 'Review withdrawn'):
+            self.status.set('Review withdrawn.' if len(rows) == 1 else f'Withdrew {len(rows)} reviews. The findings count again.')
             self.refresh()
 
 def main():

@@ -161,7 +161,9 @@ def failed_checks(report):
             gaps.append('core: manifest files unchecked')
         elif isinstance(value, list):
             for entry in value:
-                if isinstance(entry, dict) and (entry.get('status') in ('FAILED', 'unverified', 'partial') or entry.get('unchecked_files', 0)):
+                if isinstance(entry, dict) and (entry.get('status') in ('FAILED', 'partial') or
+                        (entry.get('status') == 'unverified' and not entry.get('reference_unavailable')) or
+                        entry.get('unchecked_files') or entry.get('unchecked_details')):
                     label = entry.get('target', entry.get('plugin', entry.get('theme', '')))
                     gaps.append(f'{name}: {label} incomplete')
     return sorted(clean(gap) for gap in gaps)

@@ -84,7 +84,8 @@ class Host:
     def answer(self, argv, payload=None, timeout=600):
         """Run a command and return its result, whatever its exit code, unless ssh itself failed."""
         try:
-            result = subprocess.run(self.command(argv), input=payload, capture_output=True, timeout=timeout)
+            result = subprocess.run(self.command(argv), input=payload, capture_output=True, timeout=timeout,
+                                    creationflags=subprocess.CREATE_NO_WINDOW if os.name == 'nt' else 0)
         except subprocess.TimeoutExpired:
             raise RuntimeError(f'SSH did not finish within {timeout // 60} minutes. Check --port (many hosts do not use 22; FTP is usually 21). See "IF IT WILL NOT CONNECT" in REMOTE.txt.') from None
         if result.returncode == 255:
@@ -142,10 +143,44 @@ def safe_extract(stream, destination):
     if not count:
         raise ValueError('The host sent no evidence.')
 
-def site_directory(evidence, host, root):
+SITE_CODE = re.compile(r'[A-Za-z0-9][A-Za-z0-9_-]{0,15}')
+
+
+def site_basename(host, root):
     identity = hashlib.sha256((host + '\0' + root).encode()).hexdigest()[:12]
     slug = re.sub(r'[^A-Za-z0-9.-]+', '-', host.split('@')[-1])[:40].strip('-') or 'site'
-    return evidence / (slug + '-' + identity)
+    return slug + '-' + identity
+
+
+def site_directory(evidence, host, root):
+    """Find the original or labelled folder, including for scheduled scans."""
+    base = site_basename(host, root)
+    matches = [p for p in evidence.glob('*__' + base)
+               if SITE_CODE.fullmatch(p.name[:-len(base)-2]) and p.is_dir()]
+    original = evidence / base
+    if len(matches) > 1 or (matches and original.exists()):
+        raise ValueError('More than one evidence folder matches this site. Check the folder names before continuing.')
+    return matches[0] if matches else original
+
+
+def label_site(evidence, host, root, code):
+    if code and not SITE_CODE.fullmatch(code):
+        raise ValueError('Use up to 16 letters, numbers, hyphens or underscores, starting with a letter or number.')
+    current = site_directory(evidence, host, root)
+    target = evidence / ((code + '__' if code else '') + site_basename(host, root))
+    if current.is_symlink() or getattr(current, 'is_junction', lambda: False)():
+        raise ValueError('Cannot rename a linked evidence folder.')
+    if not current.exists() and not code:
+        return current
+    if not current.exists():
+        target.mkdir(parents=True, mode=0o700)
+    elif current.name != target.name:
+        if (current / '.run-lock').exists():
+            raise ValueError('A scan or clean-up may be running. Try again when it finishes.')
+        if os.path.lexists(target) and target != current:
+            raise ValueError('The destination already exists. No folders were merged.')
+        current.rename(target)
+    return target
 
 def seal(run_dir, site_dir, metadata):
     """Record a hash of each file, linked to the previous run, so later edits can be detected."""
@@ -578,25 +613,135 @@ def sealed_run(path):
         raise ValueError('That scan has changed since it was sealed, so it cannot be used for this. ' + '; '.join(changed[:3]))
     return run_dir
 
+def component_report(run_dir, report, reviews, location):
+    """Derive a single-component file list from a sealed scan without editing it."""
+    rows = [f for f in report['findings'] if f.get('source') == 'software' and f.get('location') == location]
+    if len(rows) != 1 or not re.fullmatch(r'wp-content/(plugins|themes)/[^/]+', location):
+        raise ValueError('Choose one unverified plugin or theme from this scan.')
+    finding = rows[0]
+    kind = location.split('/')[1][:-1]
+    if finding.get('rule') != 'unverified-' + kind or not finding.get('content_complete'):
+        raise ValueError('Incomplete component scan. Check the scan limitations and scan again.')
+    if load_module('manage').review_status(finding, reviews).startswith('Reviewed benign'):
+        raise ValueError('Already marked safe. Withdraw that review first.')
+    inventory = json.loads((run_dir / 'file-inventory.json').read_bytes())
+    if inventory.get('site_root') != report.get('site_root') or inventory.get('status') != 'finished':
+        raise ValueError('The inventory does not match this site or is incomplete.')
+    batch = load_module('batch')
+    files = []
+    for path, entry in inventory['entries'].items():
+        if path != location and not path.startswith(location + '/'):
+            continue
+        if (not batch.plain_name(path) or any(part in ('', '.', '..') for part in path.split('/'))
+                or '\\' in path or ':' in path):
+            raise ValueError('Unsupported file path in this component. No list was made.')
+        if entry['status'] == 'directory':
+            continue
+        digest = entry.get('sha256', '')
+        if entry['status'] != 'hashed' or not re.fullmatch('[a-f0-9]{64}', digest):
+            raise ValueError('Some files were not fully scanned. No list was made.')
+        files.append((path, digest))
+    if not files or len(files) > batch.MAX_ENTRIES:
+        raise ValueError(f'A list needs between 1 and {batch.MAX_ENTRIES} files.')
+    snapshot = json.dumps(sorted(files), separators=(',', ':')).encode('ascii')
+    if hashlib.sha256(snapshot).hexdigest() != finding.get('sha256'):
+        raise ValueError('The file inventory does not match the reviewed component. Scan again.')
+    return dict(site_root=report['site_root'], created_utc=report['created_utc'], checks={},
+                findings=[dict(source='file', location=path, severity='review', rule=finding['rule'],
+                               sha256=digest, content_complete=True) for path, digest in files])
+
+
+def quarantined_groups(site_dir, host, root):
+    """Active receipt entries, grouped by list and plugin, theme or individual file."""
+    groups = {}
+    for folder in sorted((site_dir / 'quarantine').glob('batch-*'), reverse=True):
+        receipt = folder / 'receipt.jsonl'
+        if not LIST_NAME.fullmatch(folder.name) or not receipt.is_file():
+            continue
+        meta = json.loads((folder / 'batch.json').read_text(encoding='utf-8'))
+        if (meta.get('host'), meta.get('root'), meta.get('kind')) != (host, root, 'quarantine'):
+            continue
+        if not RUN_FOLDER.fullmatch(meta.get('run', '')):
+            raise ValueError('Invalid scan name in quarantine list.')
+        for event in active_files(receipt_events(receipt.read_text(encoding='utf-8'))):
+            if event['event'] != 'quarantined':
+                continue
+            path = event['path']
+            if (not HEX.fullmatch(event.get('sha256', '')) or not re.fullmatch('[a-f0-9]{32}', event.get('id', ''))
+                    or CONTROL_TEXT.search(path) or '\\' in path or ':' in path or any(p in ('', '.', '..') for p in path.split('/'))):
+                raise ValueError('Invalid file entry in quarantine receipt.')
+            match = re.match(r'wp-content/(plugins|themes)/([^/]+)/', path)
+            group = match[0][:-1] if match else path
+            target = match[1][:-1] + ':' + match[2] if match else None
+            row = groups.setdefault((folder.name, group), dict(run=meta['run'], target=target, files=[]))
+            row['files'].append(event)
+    return groups
+
+
+def quarantine_replacements(site_dir, host, root, batch_name, group):
+    row = quarantined_groups(site_dir, host, root).get((batch_name, group))
+    if not row:
+        raise ValueError('No active quarantine for this selection. Refresh the list.')
+    original = sealed_run(site_dir / row['run'])
+    scan = read_report(original)
+    if scan.get('site_root') != root:
+        raise ValueError('Quarantine scan belongs to another website.')
+    inventory = json.loads((original / 'file-inventory.json').read_bytes())
+    findings = []
+    for event in row['files']:
+        entry = inventory['entries'].get(event['path'], {})
+        if entry.get('status') != 'hashed' or entry.get('sha256') != event['sha256']:
+            raise ValueError('Quarantine receipt does not match the original scan.')
+        findings.append(dict(source='file', location=event['path'], severity='review', rule='quarantined',
+                             quarantine_id=event['id'], original_sha256=event['sha256']))
+    return row['target'], dict(site_root=root, created_utc=scan['created_utc'], checks=scan['checks'], findings=findings)
+
+
 def make_list(args, kind):
     """Make a list from one saved scan: files to move out, or to swap for clean copies. Nothing on the website changes."""
     run_dir = sealed_run(args.run)
     site_dir = run_dir.parent
     if site_dir != site_directory(site_dir.parent, args.host, args.root):
         raise ValueError('That scan is of another site, or of another --host or --root.')
-    reviews = review_records_for(read_report(run_dir), site_dir)
+    report = read_report(run_dir)
+    reviews = review_records_for(report, site_dir)
+    component = getattr(args, 'component', None)
+    quarantine = getattr(args, 'from_quarantine', None)
+    archive = getattr(args, 'trusted_zip', None)
+    if archive and not quarantine:
+        raise ValueError('Select a quarantined plugin or theme before choosing a ZIP.')
+    if component:
+        report = component_report(run_dir, report, reviews, component)
+        args.priority = 'review'
     spec = KINDS[kind]
     host = Host(args)
     name = spec['prefix'] + '-' + now().strftime('%Y%m%dT%H%M%SZ') + '-' + os.urandom(3).hex()
     folder = site_dir / spec['folder'] / name
     with run_lock(site_dir):
+        if quarantine:
+            target, report = quarantine_replacements(site_dir, args.host, args.root, *quarantine)
+            if args.quarantined_file:
+                report['findings'] = [f for f in report['findings'] if f['location'] == args.quarantined_file]
+                if not report['findings']:
+                    raise ValueError('This file is no longer in the selected quarantine list.')
+            reviews = []
+            if archive and (not target or not re.fullmatch(r'(plugin|theme):[A-Za-z0-9][A-Za-z0-9._-]{0,99}', target)
+                            or archive.is_symlink() or not archive.is_file() or archive.suffix.lower() != '.zip'
+                            or archive.stat().st_size > 100 * 1024 * 1024):
+                raise ValueError('Choose a trusted plugin or theme ZIP of up to 100 MiB.')
         remote_folder = private_folder(host, args) + '/' + name
         extra = {'report.json': run_dir / 'report.json'}
+        if archive:
+            extra['trusted.zip'] = archive
         if reviews:
             bundle = site_dir / ('.reviews-' + os.urandom(4).hex() + '.json')
             bundle.write_text(json.dumps(reviews), encoding='utf-8')
             extra['reviews.json'] = bundle
+        selection = site_dir / ('.component-' + os.urandom(8).hex() + '.json')
         try:
+            if component or quarantine:
+                selection.write_text(json.dumps(report), encoding='utf-8')
+                extra['report.json'] = selection
             with host_folder(host, args, spec['files'], extra) as (run_path, _):
                 tail = ['--root', args.root, '--report', run_path + '/report.json', '--output', remote_folder]
                 if reviews:
@@ -611,15 +756,29 @@ def make_list(args, kind):
                     tail += ['--php', args.php]
                 else:
                     print('Downloading and checking clean copies on the host. Nothing on the website changes.', flush=True)
+                    if archive:
+                        tail += ['--reference', target + '=' + run_path + '/trusted.zip']
                     tail += ['--locale', args.locale] + (['--core-version', args.core_version] if args.core_version else [])
                 _, answer = run_batch(host, run_path, spec['program'], 'plan', tail)
                 folder.mkdir(parents=True, mode=0o700)
                 pull_folder(host, remote_folder, folder, AGENT_SEND_FILES)
         finally:
+            if component or quarantine:
+                selection.unlink(missing_ok=True)
             if reviews:
                 bundle.unlink(missing_ok=True)
         if not (folder / 'plan.txt').is_file() or not (folder / 'plan.txt').read_bytes().startswith(spec['format'].encode()):
             raise RuntimeError('The host sent back something that is not a list of this kind.')
+        if quarantine:
+            allowed = {f['location'] for f in report['findings']}
+            proposed = plan_entries((folder / 'plan.txt').read_text(encoding='utf-8'))
+            if any(e['path'] not in allowed or e['sha256'] != 'missing' for e in proposed):
+                raise ValueError('Unexpected replacement outside the missing quarantined files.')
+        if component:
+            expected = sorted((f['location'], f['sha256']) for f in report['findings'])
+            proposed = plan_entries((folder / 'plan.txt').read_text(encoding='utf-8'))
+            if sorted((e['path'], e['sha256']) for e in proposed) != expected:
+                raise ValueError('The returned list does not match the selected plugin or theme. No files were moved.')
         meta = {'format': 'sentinel-remote-batch-1', 'kind': kind, 'host': args.host, 'root': args.root, 'remote_folder': remote_folder, 'run': run_dir.name,
                 'created_utc': now().isoformat()}
         meta.update({'priority': args.priority, 'include_critical': args.include_critical} if kind == 'quarantine' else {'locale': args.locale} if kind == 'replace' else {})
@@ -637,7 +796,8 @@ def make_list(args, kind):
         print(f'Made a list of {len(entries)} files to swap for clean copies' + (f', {missing} of them missing and to be put back' if missing else '') + '.' if entries else 'No files need a clean copy.')
         for source in plan_sources(text):
             print('  Clean copies from: ' + clean(source))
-    print(f'{sum(answer.get("skipped", {}).values())} findings were left out; skipped.txt says why.')
+    print(f'{sum(answer.get("skipped", {}).values())} findings were left out. Choose "What was left out" to see why.')
+    print('Skipped findings: ' + str(folder / 'skipped.txt'))
     print('Nothing on the website has changed.')
     print('List: ' + str(folder))
     if entries:
@@ -785,6 +945,91 @@ def render_view(run_dir):
     path.write_text(page, encoding='utf-8')
     return path
 
+def previewable(finding):
+    path = str(finding.get('location', ''))
+    parts = path.casefold().split('/')
+    name = parts[-1]
+    return bool(finding.get('source') == 'file' and HEX.fullmatch(str(finding.get('sha256', '')))
+                and finding.get('content_complete', True) is True
+                and not CONTROL_TEXT.search(path) and '\\' not in path and ':' not in path
+                and all(p and not p.startswith('.') for p in parts)
+                and not re.search(r'config|credential|password|secret|private[-_]?key|auth\.json', name)
+                and (name.endswith(('.php', '.phtml', '.log', '.txt', '.js', '.css', '.html', '.htm', '.svg'))
+                     or re.fullmatch(r'(php[-_.]?)?error[-_.]?log(\.\d+)?', name)))
+
+
+# Read through directory descriptors on the SSH host. No site code is executed.
+PREVIEW_AGENT = r"""
+import hashlib, io, itertools, json, os, re, stat, sys
+root, path, digest, line = sys.argv[1:]
+parts = path.split('/')
+if any(p in ('', '.', '..') for p in parts):
+    sys.exit(2)
+flags = os.O_RDONLY | os.O_NOFOLLOW
+fd = os.open(root, flags | os.O_DIRECTORY)
+for part in parts[:-1]:
+    child = os.open(part, flags | os.O_DIRECTORY, dir_fd=fd)
+    os.close(fd)
+    fd = child
+with os.fdopen(os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=fd), 'rb') as stream:
+    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+        sys.exit(2)
+    data = stream.read(50 * 1024 * 1024 + 1)
+if len(data) > 50 * 1024 * 1024 or hashlib.sha256(data).hexdigest() != digest:
+    sys.exit(3)
+if b'\x00' in data or data.startswith((b'PK\x03\x04', b'\x1f\x8b', b'\xff\xd8')):
+    sys.exit(4)
+if b'PRIVATE KEY-----' in data:
+    sys.exit(4)
+focus = int(line)
+log = re.search(r'(?:error[-_.]?log|\.log)(?:\.\d+)?$', path, re.I)
+count = data.count(b'\n') + int(bool(data) and not data.endswith(b'\n'))
+start = max(0, min(focus - 4, count - 8)) if focus else max(0,count-8) if log else 0
+result = []
+for i, raw in enumerate(itertools.islice(io.BytesIO(data), start, start+8), start+1):
+    text = raw[:2048].rstrip(b'\r\n').decode('utf-8', 'replace')
+    if re.search(r'password|passwd|secret|token|cookie|authorization|api[-_ ]?key|db_user|salt|://[^/ ]+:[^/ ]+@', text, re.I):
+        text = '[possible sensitive information hidden]'
+    result.append([i, text[:300] + ('...' if len(text)>300 else '')])
+print(json.dumps(result))
+"""
+
+
+def file_preview(run_dir, settings, number, expected):
+    run_dir = sealed_run(run_dir)
+    root = settings['root']
+    if not valid_remote_root(root) or run_dir.parent != site_directory(run_dir.parent.parent, settings['target'], root):
+        raise ValueError('The selected site does not match this scan.')
+    report = read_report(run_dir)
+    if not 1 <= number <= len(report['findings']):
+        raise ValueError('Select a finding from this scan.')
+    finding = report['findings'][number - 1]
+    if not previewable(finding) or finding['sha256'] != expected or report.get('site_root') != root:
+        raise ValueError('This finding cannot be previewed. Check the site folder and scan again.')
+    focus = finding.get('line')
+    if type(focus) is not int or not 1 <= focus <= 50000000:
+        focus = 0
+    host = Host(argparse.Namespace(host=settings['target'], port=settings['port'], identity=settings['key'],
+                                   ssh_command='ssh', remote_python='python3', unattended=True))
+    response = host.answer(host.agent(PREVIEW_AGENT, root, finding['location'], expected.lower(), str(focus)), timeout=60)
+    if response.returncode == 3:
+        raise ValueError('The file has changed since this scan. Scan again before reviewing it.')
+    if response.returncode == 4:
+        raise ValueError('Preview unavailable for binary or sensitive content.')
+    if response.returncode or len(response.stdout) > 65536:
+        raise ValueError('Could not read this file. It may have moved or been quarantined.')
+    rows = json.loads(response.stdout)
+    if not isinstance(rows, list) or len(rows) > 8:
+        raise ValueError('Invalid preview response.')
+    lines = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 2 or type(row[0]) is not int or not isinstance(row[1], str):
+            raise ValueError('Invalid preview line.')
+        text = ''.join(c if c.isprintable() else ' ' for c in row[1][:303])
+        lines.append(('> ' if row[0] == focus else '  ') + str(row[0]) + '  ' + text)
+    return '\n'.join(lines) or '(Empty file)'
+
+
 def record_review(args):
     """Record that you checked one finding and it is harmless, or withdraw that. Nothing on the host changes."""
     run_dir = sealed_run(args.run)
@@ -829,7 +1074,9 @@ def review_list(run_dir):
 
 def review_list_changes(run_dir, value):
     current = review_list(run_dir)
-    if not isinstance(value, dict) or any(value.get(k) != current[k] for k in ('format', 'site', 'site_root')):
+    # The optional client code can change between exporting and importing notes.
+    if (not isinstance(value, dict) or any(value.get(k) != current[k] for k in ('format', 'site_root'))
+            or str(value.get('site')).rsplit('__', 1)[-1] != current['site'].rsplit('__', 1)[-1]):
         raise ValueError('Choose a review list exported for this site.')
     if not isinstance(value.get('entries'), list):
         raise ValueError('Expected a list of findings.')
@@ -868,6 +1115,8 @@ def open_report(args):
 def remote_scan_arguments(args, run_path, references):
     tail = [args.remote_python, '-I', '-S', run_path + '/sentinel.py', '--root', args.root, '--output', run_path + '/report',
             '--file-inventory', '--max-file-mb', str(args.max_file_mb)]
+    if getattr(args, 'progress', False):
+        tail.append('--progress')
     if args.core:
         tail += ['--core-version', args.core_version, '--locale', args.locale]
     for flag in ('database', 'db_from_wp_config', 'plugins', 'themes', 'persistence', 'account_cron'):
@@ -938,6 +1187,11 @@ def scan(args):
         raise
     return monitoring.EXIT_ALERT_FAILED if alert_failed else code
 
+def scan_progress(args, stage):
+    if getattr(args, 'progress', False):
+        print(f'WPS-PROGRESS {stage} 0 0', flush=True)
+
+
 @contextlib.contextmanager
 def host_folder(host, args, names, extra):
     """A temporary folder on the host holding these program files, checked after upload and removed afterwards."""
@@ -946,6 +1200,7 @@ def host_folder(host, args, names, extra):
     if not valid_run_path(run_path):
         raise RuntimeError('The host returned an unexpected temporary folder name; stopping.')
     try:
+        scan_progress(args, 'prepare')
         print('Uploading Sentinel ' + str(len(names)) + ' program files...', flush=True)
         host.capture(host.agent(AGENT_RECEIVE, run_path), package_tar(extra, names))
         reported = json.loads(host.capture(host.agent(AGENT_HASH, run_path)))
@@ -1009,11 +1264,17 @@ def run_scan(args):
         code = subprocess.run(host.command(remote_scan_arguments(args, run_path, references), tty=args.database)).returncode
         if code not in (0, 3, 4):
             raise RuntimeError(f'The scan on the host stopped (exit {code}).')
+        scan_progress(args, 'transfer')
         print('Copying the evidence back...', flush=True)
         pull_folder(host, run_path + '/report', run_dir)
+    scan_progress(args, 'timeline')
     comparison, note = compare_with_previous(site_dir, run_dir)
     timeline_problem = write_timeline(run_dir)
+    scan_progress(args, 'vulnerabilities')
     vuln_line = write_vulns(run_dir, evidence, args)
+    if timeline_problem or vuln_line.startswith('Vulnerability check failed'):
+        scan_progress(args, 'partial')
+    scan_progress(args, 'seal')
     seal_value = seal(run_dir, site_dir, {'host': args.host, 'root': args.root, 'started_utc': started.isoformat(), 'scan_exit_code': code,
                                           'program_sha256': expected, 'note': 'Records what this computer received. It cannot prove the host reported honestly.'})
     print('Sealed run ' + run_dir.name + ' (' + seal_value[:16] + '...)')
@@ -1025,6 +1286,16 @@ def run_scan(args):
     print(vuln_line)
     page = render_view(run_dir)
     report = read_report(run_dir)
+    unavailable = []
+    for kind in ('plugins', 'themes'):
+        rows = report['checks'].get(kind)
+        if isinstance(rows, list):
+            unavailable.extend(clean(row.get(kind[:-1], 'unknown'), 100) for row in rows
+                               if isinstance(row, dict) and row.get('reference_unavailable'))
+    if unavailable:
+        scan_progress(args, 'unverified')
+        print('WordPress.org had no reference copy for these installed versions: ' + ', '.join(unavailable) + '.')
+        print('Their files were included in the file scan. Review them against trusted copies from the supplier.')
     reviewed = sum(1 for finding in apply_reviews(report, review_records_for(report, site_dir))['findings'] if isinstance(finding, dict) and finding.get('review'))
     if reviewed:
         print(f'{reviewed} findings you reviewed as harmless are counted apart in the report.')
@@ -1319,6 +1590,7 @@ def parser():
     def search(c):
         c.add_argument('--start', action='append', help='Host folder to search; repeatable. Default: your home folder')
     c = sub.add_parser('scan', allow_abbrev=False, help='Run a scan on the host and bring the evidence back')
+    c.add_argument('--progress', action='store_true', help=argparse.SUPPRESS)
     connection(c)
     scanning(c)
     c.add_argument('--root', required=True, help='Absolute path of the WordPress site on the host')
@@ -1355,11 +1627,15 @@ def parser():
         c.add_argument('--run', type=Path, required=True, help='A run folder inside the evidence folder')
         c.add_argument('--private-dir', default='~/wp-sentinel-private', help='Private folder on the host, outside every website, for lists and moved files')
         if name == 'quarantine-plan':
+            c.add_argument('--component', help='Make a separate list for one unverified plugin or theme path')
             c.add_argument('--priority', choices=('high', 'medium', 'review'), default='high', help='Include findings at this priority or higher')
             c.add_argument('--include-critical', action='store_true', help='Allow files WordPress needs in order to run')
         elif name == 'db-plan':
             c.add_argument('--php', default='php', help='PHP command on the host')
         else:
+            c.add_argument('--from-quarantine', nargs=2, metavar=('LIST', 'GROUP'))
+            c.add_argument('--quarantined-file', help='Limit a quarantine group to this one file')
+            c.add_argument('--trusted-zip', type=Path, help='Trusted local ZIP for a quarantined plugin or theme')
             c.add_argument('--locale', default='auto', help='Language edition of the WordPress core copy, such as en_GB. Default: read from the site')
             c.add_argument('--core-version', help='WordPress version of the core copy. Default: read from the site')
     for name, text in (('quarantine', 'Check a list, or with --apply move its files out of the website'), ('restore', 'Check, or with --apply put back, files a list moved'),

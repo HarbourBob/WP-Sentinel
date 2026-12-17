@@ -16,6 +16,17 @@ The timeline groups file activity by plugin and theme and shows observed version
 changes between remote scans. The Windows installer includes the TLS runtime
 files needed for the Wordfence feed.
 
+## Status: new and largely untested, with no guarantees
+
+This is new software, offered for testing under the [MIT licence](LICENSE), with no
+warranty. It may not work on your host, it may miss malware, and it may flag innocent
+files. It has been run on one real site. How much real malware the rules catch has not
+been measured. Try it on a staging copy before relying on it.
+
+A report with no findings does not mean there is no malware.
+
+Testers and developers are welcome. See [Contributing](#contributing).
+
 ## What it does
 
 - **Scans files** for malicious patterns and for PHP in places it should not be.
@@ -51,18 +62,22 @@ public document root.
 - PHP CLI with mysqli on the host, for database checks.
 - An SSH client on your own computer. Running from source also requires Python 3.8 or later.
 
+## Windows Start menu app
+
+On 64-bit Intel or AMD Windows, double-click the WP Sentinel `.msi` installer.
+WP Sentinel opens when installation finishes. To open it again, choose **Start → WP Sentinel**.
+The installer places the program and its bundled Python and Tk runtime in
+`%LOCALAPPDATA%\Programs\WP Sentinel`. Paste that path into File Explorer to view the files.
+The app uses Windows OpenSSH Client to connect to your hosting account. Choose
+**Test connection** before your first scan. [APP.txt](documentation/APP.txt) covers
+SSH keys, scanning and recovery.
+
+You can remove WP Sentinel through **Settings → Apps → Installed apps**. Saved
+settings and evidence are kept separately. To rebuild the installer on Windows,
+use x64 CPython 3.12 with Tcl/Tk and run `py -3.12 tools/build_windows.py`.
+The installer is written to `dist`.
+
 ## First scan
-
-To use a Windows-type version of WP Sentinel:
-- Download the repository
-- Unpack it to anywhere on your PC
-- Install Python on your computer
-- Double-click the file sentinel-app.py
-
-You will then be presented with the WP Sentinel primary interface.
-
-
-To use the Command Line version of WP Sentinel:
 
 Download this repository, then upload the files to a `compat/wp-sentinel` folder beside
 your `public_html`, never inside it. Use binary transfer, because converting line endings

@@ -1,4 +1,7 @@
-WORDPRESS SENTINEL 0.26.0 — SCANNING, REVIEWS AND CLEAN-UP FROM A WINDOW (PROTOTYPE)
+WORDPRESS SENTINEL 0.26.10 — SCANNING, REVIEWS AND CLEAN-UP FROM A WINDOW (PROTOTYPE)
+
+Choose About beside Schedule to see the version. Click Robert Palmer to visit
+the author's website or Get in touch for support, feature requests and bug reports.
 
 sentinel-app.py is a window for sentinel-remote.py. You fill in your site's SSH details
 once, press Scan, and the report opens in your browser. Three more windows act on what
@@ -7,6 +10,36 @@ files for verified ones, and Database fixes removes flagged code from database e
 All three can be undone. It runs exactly the same scan as
 the command line, over SSH from your computer, and keeps the sealed evidence on your
 computer. Nothing is installed on the website. See REMOTE.txt for how that works.
+
+SITE CODES AND LISTS
+
+Fill in the connection and site folder. Click Site code beside Evidence folder.
+Enter up to 16 letters, digits, hyphens or underscores, starting with a letter
+or digit. GRS gives a folder like GRS__srv149.tophost.ch-c5b4942ae7b6.
+The code belongs to that site in the chosen evidence folder. A blank code
+removes the prefix. Renaming keeps the history together. Close site windows
+first and resave daily schedules made with older releases before renaming.
+Old links to reports may need reopening through Sentinel.
+
+For skipped.txt, choose the relevant clean-up list and click What was left out.
+Open list folder takes you to that list's files. The log also gives the path.
+
+FOLLOWING A SCAN
+
+Press Scan to see the current task, elapsed time and estimated progress. The
+percentage reflects the stages you selected. Some stages take longer than
+others. The moving blue strip shows that the app is waiting for an update.
+File counts update in batches. Plugin and theme counts include comparisons
+that could not be completed, such as a plugin with no public copy.
+
+Green means the scan completed successfully. If WordPress.org had no public
+copy for a plugin or theme version, the green message mentions unverified
+software. The log names those items. Compare them with trusted copies.
+Always read the findings, even when the bar is green.
+
+Amber at 100% means some checks were incomplete, for example because files
+could not be read or a service was unavailable. Check Coverage and limitations
+and the activity log. Stopped or failed scans show Incomplete.
 
 WHAT YOU NEED
 
@@ -78,9 +111,27 @@ check reads the database details from wp-config.php on the server; see REMOTE.tx
 
 REVIEWS: MARKING FINDINGS YOU HAVE CHECKED
 
+Select one text file and click Preview file via SSH. Unlock the key first.
+The detail pane shows up to eight lines around the finding, or the start of
+the file or end of an error log when no line is given. Long lines are shortened.
+This reads the current file from the host and checks its fingerprint against
+the scan. No preview is stored in the report. If the file changed, scan again.
+Binary files, configuration files and incomplete fingerprints are excluded.
+Some sensitive lines are hidden, but logs may still contain private details.
+Read the context before deciding whether a finding is harmless.
+
 Some findings are harmless and will appear in every scan, such as a security file your
 host or a security plugin added. Once you have checked one, press Reviews / mark safe, under Latest
 scan, click the finding, press Mark as reviewed and say briefly what you checked.
+
+To use one note for several findings, hold Ctrl while clicking them or use
+Shift to select a range. You can also filter by JPEG images, ZIPs in uploads
+or error logs and search for part of a path or rule. Select unreviewed picks
+the visible findings that can be reviewed. Ctrl-click to remove any exceptions.
+Changing a filter clears the selection. Check the count before pressing Mark
+as reviewed. A filename alone cannot tell you whether the contents are safe.
+Each decision is tied to the individual finding. To undo several decisions,
+select the reviewed rows and press Withdraw reviews.
 
 A reviewed finding is counted apart in the report, under a Reviewed box, and left out
 of Quarantine and Clean copies lists. The review covers the file, or the database
@@ -118,6 +169,26 @@ start, and look at any file you are unsure about.
 
 Press Quarantine, under Latest scan. A window opens for the site filled in.
 
+To recover something already moved, open Quarantined. This tab uses saved
+receipts from all lists for this site, even after a rescan. If a folder appears
+twice, check the list date and time. The newest list appears first. Select the
+folder or expand it to select a file. Choose Select for restoration, then Check
+to verify the originals on the host before deciding whether to put them back.
+Use trusted ZIP opens Clean copies for the selected plugin or theme instead.
+Prepare a replacement before restoring originals, as it only fills missing files.
+
+For an unverified plugin or theme, open the Plugins and themes tab. Select one
+item and press Make a list for the selected item. This prepares a separate list
+of its scanned files. The ordinary priority list never adds a whole plugin or
+theme just because it could not be verified. Individual file alerts still apply.
+
+An unverified item can be legitimate. Check your backup, deactivate a plugin or
+switch away from an active theme before moving its files. Review the list and
+press Check the list before confirming. Files move one at a time. Empty folders
+and files added since the scan remain. Use the same list to put files back.
+Items marked safe require withdrawing the review first. Incomplete scans cannot
+be used to make a component list. Each list can hold up to 5,000 files.
+
 1. Make a list. Choose which priorities to include. High priority only is the default
    and the safest start. Press Make a list. Nothing on the website changes yet.
    Files WordPress needs in order to run, such as wp-config.php and anything in
@@ -149,6 +220,18 @@ List. Stopping part way is safe: files already moved stay moved, and checking th
 again carries on from where it stopped.
 
 CLEAN COPIES: SWAPPING CHANGED FILES, AND CHANGING THEM BACK
+
+Open Quarantined to see files still recorded as moved out across this site's
+lists. Select a folder or file and choose Check WordPress.org. For a custom or
+premium plugin or theme, choose Use trusted ZIP and select a known-good copy
+of the same release. The ZIP should contain the plugin or theme folder or its
+contents. Sentinel uploads it to your host to prepare the list. It cannot
+verify the publisher of a ZIP you supply.
+
+Check the source and any files left out before you proceed. The list only adds
+missing files. It never uses the quarantined original as a clean copy. Change
+back removes copies added this way. The originals stay in quarantine until you
+use Put files back, which will not overwrite a replacement.
 
 Quarantine is for files that should not be there at all. Clean copies are for files the
 site needs, such as WordPress core files or a plugin's own files, that differ from the

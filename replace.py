@@ -66,6 +66,7 @@ class Sources:
         self.root, self.folder, self.core_version, self.locale = root, folder, core_version, locale
         self.references = dict(item.split('=', 1) for item in references)
         self.opened, self.described = {}, {}
+        self.scanned_versions = {}
 
     def close(self):
         for source in self.opened.values():
@@ -123,6 +124,13 @@ class Sources:
         if not re.fullmatch('[a-z0-9][a-z0-9-]*', slug) or not directory.is_dir():
             raise NoSource(f'not an ordinary {kind} folder: add --reference {target}=YOUR.zip if you have a trusted copy')
         version = s.plugin_version(directory) if kind == 'plugin' else s.theme_version(directory)
+        if owner in self.scanned_versions:
+            scanned = self.scanned_versions[owner]
+            if not scanned:
+                raise NoSource('no verified public version in the original scan. Choose a trusted ZIP in Clean copies > Quarantined')
+            if version and version != scanned:
+                raise NoSource('the installed version differs from the quarantined version')
+            version = scanned
         if not version:
             raise NoSource(f'its version could not be read: add --reference {target}=YOUR.zip if you have a trusted copy')
         digests, note = None, 'Themes have no published checksums, so this rests on the HTTPS download alone.'
@@ -190,6 +198,8 @@ def make_plan(report_path, root, reviews_dir, output, references=(), core_versio
     for finding in report['findings']:
         if isinstance(finding, dict) and finding.get('source') == 'file':
             files.setdefault(str(finding.get('location', '')), []).append(finding)
+        elif isinstance(finding, dict) and finding.get('source') == 'software':
+            skip('unverified software: for files moved out, open Clean copies > Quarantined', finding.get('location', ''))
         elif isinstance(finding, dict) and finding.get('severity') in ('high', 'medium', 'review'):
             # Listed, not just counted, so it is clear these still need dealing with another way.
             what = str(finding.get('severity')) + ' ' + str(finding.get('rule', '')) + ' in ' + str(finding.get('location', ''))
@@ -220,6 +230,24 @@ def make_plan(report_path, root, reviews_dir, output, references=(), core_versio
             if owner is None:
                 skip('no official copy exists for this location: if it should not be there, use Quarantine (batch-plan)', location)
                 continue
+            if any(item.get('rule') == 'quarantined' for item in selected):
+                try:
+                    item = selected[0]
+                    _, record = q.read_item(root, output.parent / 'quarantine-store', item['quarantine_id'])
+                    if (record.get('status') != 'quarantined' or record.get('relative_path') != location
+                            or record.get('sha256') != item['original_sha256']):
+                        raise ValueError('The original quarantine record no longer matches.')
+                    if os.path.lexists(q.target_path(root, location)):
+                        raise ValueError('A file already exists here. It will not be overwritten.')
+                except (KeyError, OSError, ValueError) as error:
+                    skip(f'quarantine check failed: {error}', location)
+                    continue
+                kind, slug = owner
+                if kind != 'core' and owner not in sources.scanned_versions:
+                    rows = report['checks'].get(kind + 's')
+                    sources.scanned_versions[owner] = next((r['version'] for r in rows
+                        if r.get(kind) == slug and r.get('status') == 'compared'
+                        and re.fullmatch('[A-Za-z0-9][A-Za-z0-9._-]{0,63}', r.get('version') or '')), None) if isinstance(rows, list) else None
             try:
                 source = sources.get(owner)
                 clean = sources.clean_copy(source, member_name(location, owner))
@@ -230,7 +258,9 @@ def make_plan(report_path, root, reviews_dir, output, references=(), core_versio
                 skip(f'clean copy refused: {error}', location)
                 continue
             if clean is None:
-                if location in b.ROOT_CRITICAL:
+                if source['label'].startswith('your-zip-'):
+                    skip('file missing from the selected ZIP: check the folder layout and release', location)
+                elif location in b.ROOT_CRITICAL:
                     skip('this file is unique to your site: inspect and clean it by hand', location)
                 else:
                     skip('not part of the official copy: if it should not be there, use Quarantine (batch-plan)', location)
@@ -245,6 +275,9 @@ def make_plan(report_path, root, reviews_dir, output, references=(), core_versio
                     old = MISSING
             except (OSError, ValueError) as error:
                 skip(f'the current file cannot be replaced: {error}', location)
+                continue
+            if old != MISSING and any(item.get('rule') == 'quarantined' for item in selected):
+                skip('file reappeared during planning: no overwrite allowed', location)
                 continue
             if old == new:
                 skip('already identical to the clean copy: the finding is a false alarm or was already fixed', location)

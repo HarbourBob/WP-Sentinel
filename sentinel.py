@@ -22,7 +22,44 @@ import urllib.parse
 import urllib.request
 import urllib.error
 
-VERSION = '0.26.0'
+VERSION = '0.26.10'
+
+def progress(stage, done=0, total=0):
+    print(f'WPS-PROGRESS {stage} {done} {total}', flush=True)
+
+
+def counted(items, stage, report, step=1):
+    """Count completed iterations, including early continues."""
+    total = len(items)
+    if report:
+        report(stage, 0, total)
+    for number, item in enumerate(items, 1):
+        yield item
+        if report and (number % step == 0 or number == total):
+            report(stage, number, total)
+
+
+def component_entries(base, report, empty):
+    entries = sorted(base.iterdir())
+    if not report:
+        yield from entries
+        return
+    def included(path):
+        if f'wp-content/{base.name}/{path.name}' in empty:
+            return False
+        return (path.is_symlink() or not path.is_file() or
+                (base.name == 'plugins' and path.suffix.lower() == '.php' and path.name.lower() != 'index.php'))
+    selected = {p for p in entries if included(p)}
+    done = 0
+    if not selected:
+        report(base.name + 'empty')
+    else:
+        report(base.name, done, len(selected))
+    for path in entries:
+        yield path
+        if path in selected:
+            done += 1
+            report(base.name, done, len(selected))
 SEVERITIES = ('high', 'medium', 'review', 'info')
 PHP_SUFFIXES = {'.php', '.phtml', '.php3', '.php4', '.php5', '.php7', '.php8', '.phar', '.pht', '.phtm', '.phps'}
 SCRIPT_SUFFIXES = {'.js', '.html', '.htm', '.svg'}
@@ -266,8 +303,12 @@ def owner_names(entries):
             pass
     return names
 
-def scan_files(root, max_bytes, max_files, inventory=None, separate_sites=(), coverage=None):
+def scan_files(root, max_bytes, max_files, inventory=None, separate_sites=(), coverage=None, empty_components=None, report=None):
     findings, files, limitations = [], {}, []
+    # Quarantine leaves the directory tree in place for restoration. Only
+    # exclude trees we actually traversed and found completely empty.
+    empty = set()
+    scope_known = True
     if inventory is not None:
         inventory.update(format='sentinel-file-inventory-1', site_root=str(root), status='in-progress',
                          started_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -278,6 +319,7 @@ def scan_files(root, max_bytes, max_files, inventory=None, separate_sites=(), co
         if inventory is not None:
             inventory['entries'][str(path)] = dict(status=status, **details, **(file_metadata(st) if st is not None else {}))
     def directory_gap(relative):
+        empty.discard('/'.join(relative.split('/')[:3]))
         # Keep the gap specific so one skipped folder does not blind comparisons elsewhere.
         if inventory is not None:
             inventory['traversal_complete'] = False
@@ -294,14 +336,23 @@ def scan_files(root, max_bytes, max_files, inventory=None, separate_sites=(), co
     visited = 0
     stopped = False
     def walk_error(error):
+        nonlocal scope_known
         skipped['unreadable'] += 1
         try:
             directory_gap(Path(error.filename).relative_to(root).as_posix())
         except (TypeError, ValueError):
+            scope_known = False
             if inventory is not None:
                 inventory['traversal_complete'] = False
                 inventory['traversal_scope_known'] = False
     for folder, dirs, names in os.walk(root, followlinks=False, onerror=walk_error):
+        parts = Path(folder).relative_to(root).parts
+        if len(parts) >= 3 and parts[0] == 'wp-content' and parts[1] in ('plugins', 'themes'):
+            component = '/'.join(parts[:3])
+            if names:
+                empty.discard(component)
+            elif len(parts) == 3:
+                empty.add(component)
         safe_dirs = []
         for name in dirs:
             details = lstat_or_none(Path(folder, name))
@@ -365,6 +416,8 @@ def scan_files(root, max_bytes, max_files, inventory=None, separate_sites=(), co
                     continue
                 observed(rel, 'hashed', opened, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
                 files[rel] = hashlib.md5(data).hexdigest()
+                if report and (len(files) == 1 or len(files) % 100 == 0):
+                    report('files', len(files))
                 # Contents stay in memory: only rule names, line numbers and hashes are recorded,
                 # which is what makes it safe to include configuration files holding secrets.
                 text = data.decode('utf-8', errors='replace')
@@ -389,6 +442,8 @@ def scan_files(root, max_bytes, max_files, inventory=None, separate_sites=(), co
             if inventory is not None:
                 inventory['file_limit_reached'] = True
             break
+    if empty_components is not None and not stopped and scope_known:
+        empty_components.update(empty)
     # WordPress also accepts wp-config.php one directory above the site root.
     outer = root.parent / 'wp-config.php'
     if not (root / 'wp-config.php').exists() and outer.is_file() and not outer.is_symlink() and outer.stat().st_size <= max_bytes:
@@ -453,11 +508,11 @@ def mark_verified(findings, verified):
             finding.update(original_severity=finding['severity'], severity='info', verified_official=True,
                            reason='Verified official: this file matches the official copy, so the match below is the original code, not an addition. ' + finding.get('reason', ''))
 
-def check_core(root, hashes, version, locale, verified=None):
+def check_core(root, hashes, version, locale, verified=None, report=None):
     verified = set() if verified is None else verified
     manifest = core_manifest(version, locale)
     results, unchecked = [], 0
-    for name, digest in manifest.items():
+    for name, digest in counted(manifest.items(), 'core', report, 100):
         parts = name.split('/')
         if name.startswith('wp-content/'):
             continue
@@ -526,14 +581,14 @@ def theme_version(directory):
 def public_zip_url(kind, slug, version):
     return f'https://downloads.wordpress.org/{kind}/{slug}.{version}.zip'
 
-def check_themes(root, hashes, skip=(), verified=None):
+def check_themes(root, hashes, skip=(), verified=None, report=None, empty=()):
     """Compare themes with their WordPress.org ZIPs. Themes have no published checksums."""
     base = root / 'wp-content' / 'themes'
     findings, statuses = [], []
     if base.is_symlink() or (root / 'wp-content').is_symlink() or not inside(base.resolve(), root) or not base.is_dir():
         return [], [{'status': 'unverified', 'reason': 'Theme directory absent or symlinked'}]
     with tempfile.TemporaryDirectory(prefix='sentinel-themes-') as temporary:
-        for directory in sorted(base.iterdir()):
+        for directory in component_entries(base, report, empty):
             slug = directory.name
             if directory.is_file() and not directory.is_symlink():
                 continue
@@ -560,21 +615,25 @@ def check_themes(root, hashes, skip=(), verified=None):
                 status.update(status='compared', matched_files=detail['matched_files'], differences=detail['differences'], unchecked_details=detail['unchecked_details'])
                 archive.unlink()
             except urllib.error.HTTPError as exc:
+                status['reference_unavailable'] = exc.code == 404
                 status['reason'] = f'No copy on WordPress.org (HTTP {exc.code}); custom, premium, child or unpublished themes need a trusted reference ZIP'
             except Exception as exc:
                 status['reason'] = 'Could not verify: ' + type(exc).__name__
     return findings, statuses
 
-def check_plugins(root, hashes, verified=None):
+def check_plugins(root, hashes, verified=None, report=None, empty=()):
     verified = set() if verified is None else verified
     base = root / 'wp-content' / 'plugins'
     findings, statuses = [], []
     if base.is_symlink() or (root / 'wp-content').is_symlink() or not inside(base.resolve(), root) or not base.is_dir():
         return [], [{'status': 'unverified', 'reason': 'Plugin directory absent or symlinked'}]
-    for directory in sorted(base.iterdir()):
+    for directory in component_entries(base, report, empty):
         slug = directory.name
         status = {'plugin': slug, 'status': 'unverified'}
         if directory.is_file() and not directory.is_symlink():
+            if slug == 'index.php':
+                # The ordinary WordPress placeholder still passes through scan_files.
+                continue
             status['entry_type'] = 'standalone-file'
         statuses.append(status)
         if directory.is_symlink() or not directory.is_dir() or not re.fullmatch('[a-z0-9][a-z0-9-]*', slug):
@@ -614,10 +673,59 @@ def check_plugins(root, hashes, verified=None):
                 findings.append(dict(source='file', location=prefix + name, severity='review', rule='plugin-extra-file', reason='Extra file absent from the official plugin manifest; may be generated content or a local customization.', line=None))
             status.update(status='compared', matched_files=matched, unchecked_files=unchecked, unchecked_details=unchecked_details, differences=differences)
         except urllib.error.HTTPError as exc:
+            status['reference_unavailable'] = exc.code == 404
             status['reason'] = f'Official manifest unavailable (HTTP {exc.code}); custom/premium or unpublished versions may have no reference'
         except Exception as exc:
             status['reason'] = 'Could not verify: ' + type(exc).__name__
     return findings, statuses
+
+def comparison_incomplete(item):
+    return (item.get('status') in ('FAILED', 'partial') or
+            (item.get('status') == 'unverified' and not item.get('reference_unavailable')) or
+            bool(item.get('unchecked_files') or item.get('unchecked_details')))
+
+
+def unverified_findings(checks, inventory):
+    """One review per component. Only complete file snapshots can be marked safe."""
+    references = {r['target'] for r in checks.get('references', [])
+                  if r.get('status') == 'compared-to-user-supplied-reference' and not r.get('unchecked_details')}
+    pending = {}
+    for kind in ('plugin', 'theme'):
+        rows = checks.get(kind + 's')
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            slug = row.get(kind)
+            if not slug or row.get('status') != 'unverified' or kind + ':' + slug in references:
+                continue
+            if row.get('entry_type') == 'standalone-file' and (slug.lower() == 'index.php' or not slug.lower().endswith('.php')):
+                continue
+            location = f'wp-content/{kind}s/{slug}'
+            version = ' ' + row['version'] if row.get('version') else ''
+            reason = (f'Unverified {kind}: {slug}{version}. Check that you recognise it and compare it with a trusted copy. '
+                      'Custom and premium software may have no public copy. ' + row.get('reason', ''))
+            pending[location] = dict(source='software', location=location, severity='review',
+                                     rule='unverified-' + kind, reason=reason, line=None)
+    if not pending or not inventory or inventory.get('file_limit_reached') or not inventory.get('traversal_scope_known'):
+        return list(pending.values())
+    snapshots = {path: [] for path in pending}
+    incomplete = set()
+    for path in inventory['uninspected_directories']:
+        incomplete.add('/'.join(path.split('/')[:3]))
+    for path, entry in inventory['entries'].items():
+        component = '/'.join(path.split('/')[:3])
+        if component not in pending or entry['status'] == 'directory':
+            continue
+        if entry['status'] != 'hashed':
+            incomplete.add(component)
+        else:
+            snapshots[component].append((path, entry['sha256']))
+    for path, files in snapshots.items():
+        if files and path not in incomplete:
+            data = json.dumps(sorted(files), separators=(',', ':')).encode('ascii')
+            pending[path].update(sha256=hashlib.sha256(data).hexdigest(), content_complete=True)
+    return list(pending.values())
+
 
 def safe_zip_files(z):
     """The file entries of a reference ZIP, refusing anything unsafe. Nothing is extracted."""
@@ -1119,6 +1227,7 @@ def main():
     parser.add_argument('--output', required=True, type=Path, help='New report directory outside the website')
     parser.add_argument('--max-file-mb', type=int, default=2)
     parser.add_argument('--file-inventory', action='store_true', help='Save SHA-256 inventory from the same file reads')
+    parser.add_argument('--progress', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--max-files', type=int, default=100000)
     parser.add_argument('--core-version', help="Opt in to official checksum download for this known version, or 'auto' to read it from wp-includes/version.php")
     parser.add_argument('--rules', type=Path, help='Rule pack to use instead of rules.json beside this program')
@@ -1160,7 +1269,13 @@ def main():
     print('Scanning files with rule pack ' + pack['version'] + '. No website files will be modified.', flush=True)
     file_inventory = {} if args.file_inventory else None
     file_coverage = {}
-    findings, hashes, limitations, visited = scan_files(root, args.max_file_mb * 1024 * 1024, args.max_files, file_inventory, set(args.separate_site), file_coverage)
+    empty_components = set()
+    emit = progress if args.progress else None
+    if emit:
+        emit('files')
+    findings, hashes, limitations, visited = scan_files(root, args.max_file_mb * 1024 * 1024, args.max_files, file_inventory, set(args.separate_site), file_coverage, empty_components, emit)
+    if emit:
+        emit('files', len(hashes))
     if args.file_inventory:
         pending = output / 'file-inventory.json.tmp'
         with pending.open('x', encoding='utf-8') as stream:
@@ -1173,6 +1288,8 @@ def main():
               'files': file_coverage}
     verified = set()
     if args.core_version:
+        if emit:
+            emit('core')
         print('Downloading official core checksums...', flush=True)
         try:
             if args.core_version == 'auto':
@@ -1187,13 +1304,15 @@ def main():
                 findings.append(dict(source='file', location='wp-includes/version.php', severity='review', rule='core-version-differs', line=None,
                                      reason=f'The site says it is WordPress {detected}, but this check used {version}. If you upgraded, update the profile or use --core-version auto; otherwise many core files will look changed.'))
             locale = detect_core_locale(root) if args.locale == 'auto' else args.locale
-            core, unchecked = check_core(root, hashes, version, locale, verified)
+            core, unchecked = check_core(root, hashes, version, locale, verified, emit)
             findings.extend(core)
             checks['core'] = f'Compared with {version} / {locale}; {unchecked} manifest files unchecked.'
         except Exception as exc:
             checks['core'] = 'FAILED: ' + type(exc).__name__
             limitations.append('Core checksum verification failed; no conclusion about core integrity.')
     if args.database or args.db_from_wp_config or args.db_credentials:
+        if emit:
+            emit('database')
         try:
             credentials = wp_config_credentials(root) if args.db_from_wp_config else file_credentials(args.db_credentials, root) if args.db_credentials else None
             db = scan_database(args.php, Path(__file__).resolve().with_name('database.php'), args.db_row_limit, args.db_value_limit, credentials)
@@ -1207,11 +1326,13 @@ def main():
             print('DATABASE CHECK FAILED: ' + detail, flush=True)
             limitations.append('Database inspection failed or was interrupted; no database conclusion.')
     if args.plugins:
+        if emit:
+            emit('plugins')
         print('Checking WordPress.org plugin manifests; unavailable references will be marked unverified.', flush=True)
         try:
-            plugin_findings, plugin_status = check_plugins(root, hashes, verified)
+            plugin_findings, plugin_status = check_plugins(root, hashes, verified, emit, empty_components)
             findings.extend(plugin_findings)
-            checks['plugins'] = plugin_status
+            checks['plugins'] = [row for row in plugin_status if 'wp-content/plugins/' + row.get('plugin', '') not in empty_components]
         except Exception as exc:
             checks['plugins'] = 'FAILED: ' + type(exc).__name__
             limitations.append('Plugin verification failed; no complete plugin integrity conclusion.')
@@ -1226,15 +1347,22 @@ def main():
                 checks['references'].append({'status': 'FAILED', 'reason': type(exc).__name__, 'target': specification.split('=', 1)[0]})
                 limitations.append('A supplied reference ZIP comparison failed; check archive layout, target directory, and documented limits.')
     if args.themes:
+        if emit:
+            emit('themes')
         print('Comparing themes with their WordPress.org copies; themes without one will be marked unverified.', flush=True)
         try:
-            theme_findings, theme_status = check_themes(root, hashes, {item.split('=', 1)[0] for item in args.reference}, verified)
+            supplied = {r['target'] for r in checks.get('references', [])
+                        if r.get('status') == 'compared-to-user-supplied-reference' and not r.get('unchecked_details')}
+            theme_findings, theme_status = check_themes(root, hashes, supplied, verified, emit, empty_components)
             findings.extend(theme_findings)
-            checks['themes'] = theme_status
+            checks['themes'] = [row for row in theme_status if 'wp-content/themes/' + row.get('theme', '') not in empty_components]
         except Exception as exc:
             checks['themes'] = 'FAILED: ' + type(exc).__name__
             limitations.append('Theme verification failed; no complete theme integrity conclusion.')
+    findings.extend(unverified_findings(checks, file_inventory))
     if args.persistence or args.account_cron:
+        if emit:
+            emit('startup')
         print('Inspecting common startup locations without executing site code...', flush=True)
         try:
             spec = importlib.util.spec_from_file_location('sentinel_persistence', Path(__file__).resolve().with_name('persistence.py'))
@@ -1257,6 +1385,8 @@ def main():
         'Symlinks are skipped where detected. This is not a secure sandbox against a hostile process changing directory paths during the scan.',
         'Reports contain relative file paths and database record identifiers; keep reports private.'
     ])
+    if emit:
+        emit('report')
     mark_verified(findings, verified)
     # Add review fingerprints to reference findings only when bytes still match
     # the file snapshot used in that comparison. Missing files have no hash.
@@ -1281,6 +1411,8 @@ def main():
     findings.sort(key=lambda item: SEVERITIES.index(item['severity']) if item['severity'] in SEVERITIES else len(SEVERITIES))
     priorities = {level: sum(item['severity'] == level for item in findings) for level in SEVERITIES}
     software = software_inventory(root)
+    for kind in ('plugins', 'themes'):
+        software[kind] = [row for row in software[kind] if f"wp-content/{kind}/{row['slug']}" not in empty_components]
     if software.get('limitations'):
         checks['software'] = {'status': 'partial', 'limitations': software['limitations']}
     report = dict(version=VERSION, rules_version=pack['version'], site_root=str(root), priority_counts=priorities, created_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
@@ -1308,7 +1440,7 @@ def main():
         status = 3
     if any(isinstance(value, dict) and value.get('status') == 'partial' for value in checks.values()):
         status = 3
-    if any(isinstance(value, list) and any(item.get('status') in ('FAILED', 'unverified') or item.get('unchecked_files', 0) for item in value) for value in checks.values()):
+    if any(isinstance(value, list) and any(comparison_incomplete(item) for item in value) for value in checks.values()):
         status = 3
     if args.core_version and checks['core'].startswith('Compared') and unchecked:
         status = 3

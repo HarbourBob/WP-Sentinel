@@ -1,4 +1,5 @@
-"""Build the per-user x64 MSI with stock Windows CPython 3.12 (including Tk)."""
+"""Build the x64 MSI or pass --portable for a standalone Windows ZIP."""
+import argparse
 import os
 from pathlib import Path
 import re
@@ -11,9 +12,6 @@ import zipfile
 
 if sys.platform != 'win32' or sys.version_info[:2] != (3, 12) or 'AMD64' not in sys.version:
     raise SystemExit('Build with Windows x64 CPython 3.12, including Tcl/Tk.')
-
-import msilib as msi
-from msilib import schema, sequence
 
 ROOT = Path(__file__).resolve().parents[1]
 PYTHON = Path(sys.base_prefix)
@@ -29,6 +27,60 @@ APP_FILES = (
 )
 
 
+def signer(path):
+    """Require a valid Authenticode signature and return its signer subject."""
+    script = (r"Import-Module ($PSHOME + '\Modules\Microsoft.PowerShell.Security') -ErrorAction Stop; "
+              "$s = Get-AuthenticodeSignature -LiteralPath $env:WPS_CHECK; "
+              "if ($s.Status -eq 'Valid') { $s.SignerCertificate.Subject } "
+              "else { throw $s.StatusMessage }")
+    result = subprocess.run(['powershell', '-NoProfile', '-NonInteractive', '-Command', script],
+                            capture_output=True, text=True, env={**os.environ, 'WPS_CHECK': str(path)})
+    if result.returncode:
+        raise SystemExit(result.stderr or 'PowerShell signature check failed')
+    return result.stdout.strip()
+
+
+def check_runtime():
+    # Ship only python.org binaries. A Python bundled with another product (for
+    # example a coding tool's private runtime) is signed by that vendor and may
+    # carry its own patches, such as a custom certificate policy.
+    for name in ('python.exe', 'pythonw.exe', 'python312.dll'):
+        subject = signer(PYTHON / name)
+        if 'Python Software Foundation' not in subject:
+            raise SystemExit(f'{PYTHON / name} is signed by {subject or "nobody"}, not the '
+                             'Python Software Foundation. Build with the python.org 3.12 x64 installer.')
+
+
+def sign(path):
+    """Authenticode-sign the MSI when signing is configured; otherwise warn.
+
+    Azure Trusted Signing: set WPS_SIGN_DLIB (Azure.CodeSigning.Dlib.dll) and
+    WPS_SIGN_METADATA (metadata.json with Endpoint, CodeSigningAccountName,
+    CertificateProfileName). Certificate on a token or in the store: set
+    WPS_SIGN_THUMBPRINT. WPS_SIGNTOOL overrides the signtool.exe path.
+    """
+    dlib, metadata = os.environ.get('WPS_SIGN_DLIB'), os.environ.get('WPS_SIGN_METADATA')
+    thumbprint = os.environ.get('WPS_SIGN_THUMBPRINT')
+    if not (dlib and metadata) and not thumbprint:
+        print('WARNING: unsigned build. SmartScreen will block it on download.', file=sys.stderr)
+        return
+    signtool = os.environ.get('WPS_SIGNTOOL') or shutil.which('signtool')
+    if not signtool:
+        kits = sorted(Path(os.environ.get('ProgramFiles(x86)', r'C:\Program Files (x86)'),
+                           'Windows Kits/10/bin').glob('*/x64/signtool.exe'))
+        signtool = str(kits[-1]) if kits else None
+    if not signtool:
+        raise SystemExit('signtool.exe not found: install the Windows SDK or set WPS_SIGNTOOL.')
+    command = [signtool, 'sign', '/v', '/fd', 'SHA256', '/td', 'SHA256',
+               '/d', 'WP Sentinel']
+    if dlib and metadata:
+        command += ['/tr', 'http://timestamp.acs.microsoft.com', '/dlib', dlib, '/dmdf', metadata]
+    else:
+        command += ['/tr', 'http://timestamp.digicert.com', '/sha1', thumbprint]
+    subprocess.run(command + [str(path)], check=True)
+    subprocess.run([signtool, 'verify', '/pa', str(path)], check=True)
+
+
 def payload(temp):
     for name in APP_FILES:
         yield Path(name), ROOT / name
@@ -39,7 +91,7 @@ def payload(temp):
                  'vcruntime140.dll', 'vcruntime140_1.dll', 'LICENSE.txt'):
         yield runtime / name, PYTHON / name
     for path in sorted((PYTHON / 'DLLs').iterdir()):
-        if path.suffix in ('.dll', '.pyd') and not path.stem.startswith('_test'):
+        if path.suffix in ('.dll', '.pyd') and '_test' not in path.stem:
             yield runtime / 'DLLs' / path.name, path
     for folder in ('tcl8', 'tcl8.6', 'tk8.6'):
         base = PYTHON / 'tcl' / folder
@@ -76,7 +128,46 @@ def payload(temp):
     yield runtime / archive.name, archive
 
 
+def portable(temp):
+    subprocess.run([sys.executable, '-I', '-B', str(ROOT / 'verify-package.py')], check=True)
+    release = re.search(r"^VERSION = '([^']+)'", (ROOT / 'sentinel.py').read_text('utf-8'), re.M)[1]
+    output = ROOT / 'dist' / f'WP-Sentinel-{release}-windows-x64-portable.zip'
+    output.parent.mkdir(exist_ok=True)
+    launcher = r'''@echo off
+setlocal DisableDelayedExpansion
+if not exist "%~dp0app\runtime\pythonw.exe" goto missing
+if not exist "%~dp0app\sentinel-app.py" goto missing
+start "" /D "%~dp0app" "%~dp0app\runtime\pythonw.exe" -I -B "%~dp0app\sentinel-app.py"
+if not errorlevel 1 exit /b 0
+:missing
+echo Could not start WP Sentinel. Extract the entire ZIP and keep the app folder beside this launcher.
+pause
+exit /b 1
+'''
+    with zipfile.ZipFile(temp / output.name, 'w', zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr('Start WP Sentinel.bat', launcher.replace('\n', '\r\n'))
+        archive.writestr('Read me.txt', 'Extract all files, then double-click Start WP Sentinel.bat.\r\n'
+                         'Python is included. Remote scans need Windows OpenSSH Client.\r\n'
+                         'See app\\documentation\\APP.txt for instructions. Settings and evidence\r\n'
+                         'are stored in your Windows user profile. Keep this folder in place if you schedule scans.\r\n')
+        for dest, source in payload(temp):
+            archive.write(source, 'app/' + dest.as_posix())
+    with zipfile.ZipFile(temp / output.name) as archive:
+        if archive.testzip():
+            raise ValueError('Corrupt portable ZIP')
+        archive.extractall(temp / 'Portable test')
+    app = temp / 'Portable test/app'
+    python = app / 'runtime/python.exe'
+    subprocess.run([str(python), '-I', '-B', 'verify-package.py'], cwd=app, check=True)
+    subprocess.run([str(python), '-I', '-B', '-c',
+                    'import runpy, ssl; ssl.create_default_context(); runpy.run_path("sentinel-app.py")'],
+                   cwd=app, check=True)
+    return publish(temp, output.name)
+
+
 def build(temp):
+    import msilib as msi
+    from msilib import schema, sequence
     release = re.search(r"^VERSION = '([^']+)'", (ROOT / 'sentinel.py').read_text('utf-8'), re.M)[1]
     major, minor, patch, rc = re.fullmatch(r'(\d+)\.(\d+)\.(\d+)(?:-rc(\d+))?', release).groups()
     # Windows Installer accepts three numeric fields. Same-version replacement also permits RC-to-final upgrades.
@@ -157,6 +248,11 @@ def build(temp):
     cab.commit(db)
     # Close the database before publishing the completed file.
     del summary, folders, app, programs, local, root, folder, db
+    sign(temp / name)
+    return publish(temp, name)
+
+
+def publish(temp, name):
     output = ROOT / 'dist' / name
     output.parent.mkdir(exist_ok=True)
     # A file moved out of TemporaryDirectory retains that private directory's ACL.
@@ -172,6 +268,9 @@ def build(temp):
 
 
 if __name__ == '__main__':
-    # Build on the output volume so publishing the finished MSI is atomic.
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--portable', action='store_true')
+    args = parser.parse_args()
+    check_runtime()
     with tempfile.TemporaryDirectory(dir=ROOT) as work:
-        print(build(Path(work)))
+        print((portable if args.portable else build)(Path(work)))

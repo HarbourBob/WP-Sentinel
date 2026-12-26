@@ -114,6 +114,8 @@ def parser():
         c.add_argument('--db-from-wp-config', action='store_true', help='Check the database without prompting, reading its details from wp-config.php as text')
         c.add_argument('--db-credentials', type=Path, help='Check the database without prompting, using this private JSON file')
         c.add_argument('--reference', action='append', default=[])
+        if scan_name == 'scan':
+            c.add_argument('--baseline', type=Path, help='Report folder from an earlier scan of a copy you trust')
         if scan_name == 'routine-check':
             c.add_argument('--before', type=Path, help='Optional explicit earlier inventory; otherwise select newest valid finished inventory')
             c.add_argument('--alert-config', type=Path, help='Alert settings: tell you about new or changed findings and failures')
@@ -200,7 +202,7 @@ def command(args, profile):
         for flag in ['database', 'db-from-wp-config', 'plugins', 'themes', 'persistence', 'account-cron']:
             if getattr(args, flag.replace('-', '_')):
                 tail.append('--' + flag)
-        for flag in ['db-credentials', 'max-files', 'db-row-limit', 'db-value-limit', 'php', 'fail-on']:
+        for flag in ['db-credentials', 'max-files', 'db-row-limit', 'db-value-limit', 'php', 'fail-on', 'baseline']:
             value = getattr(args, flag.replace('-', '_'), None)
             if value is not None:
                 tail += ['--' + flag, str(value)]

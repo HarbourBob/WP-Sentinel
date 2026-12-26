@@ -111,7 +111,8 @@ class UnverifiedTest(unittest.TestCase):
                 cp = clean / 'plan.txt'
                 checked = replace.apply_plan(root, store, cp)
                 self.assertEqual(checked['ready'], 1)
-                replace.apply_plan(root, store, cp, True, checked['plan_sha256'])
+                result = replace.apply_plan(root, store, cp, True, checked['plan_sha256'])
+                self.assertEqual(result['replaced'], 1, result)
                 self.assertEqual(path.read_bytes(), b'clean')
                 self.assertFalse((path.parent / 'extra.txt').exists())
                 self.assertFalse(replace.make_plan(source, root, None, Path(work) / f'repeat{n}', refs)['files_in_plan'])

@@ -23,6 +23,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 import webbrowser
 
 HERE = Path(__file__).resolve().parent
+WINDOWS_GUIDE = HERE.parent / 'Windows User Guide.pdf'
 REMOTE = HERE / 'sentinel-remote.py'
 SETTINGS = Path.home() / '.wp-sentinel-app.json'
 DEFAULT_EVIDENCE = (Path.home() if Path(sys.base_prefix) == HERE / 'runtime' else HERE) / 'sentinel-evidence'
@@ -208,6 +209,7 @@ class App:
         scheduling = tk.Menu(menu, tearoff=False)
         menu.add_cascade(label='Schedule', menu=scheduling)
         scheduling.add_command(label='Daily scan…', command=self.schedule)
+        menu.add_command(label='Baseline', command=self.baseline)
         menu.add_command(label='About', command=self.about)
         saved = self.load_settings()
         self.v = {name: tk.StringVar(value=saved.get(name, default)) for name, default in (
@@ -290,6 +292,74 @@ class App:
         root.protocol('WM_DELETE_WINDOW', self.close)
         root.after(100, self.pump)
 
+    def baseline(self):
+        if self.process:
+            messagebox.showinfo('Baseline', 'Wait for the current operation to finish.')
+            return
+        evidence = self.evidence()
+        host = self.v['user'].get().strip() + '@' + self.v['server'].get().strip()
+        root = self.v['root'].get().strip()
+        try:
+            site = remote.site_directory(evidence, host, root)
+            runs = sorted((p for p in site.glob('*') if remote.RUN_FOLDER.fullmatch(p.name)
+                           and (p / 'EVIDENCE.json').is_file() and (p / 'file-inventory.json').is_file()),
+                          reverse=True)
+        except (OSError, ValueError) as error:
+            messagebox.showerror('Baseline', str(error))
+            return
+        top = tk.Toplevel(self.root)
+        top.title('Compare saved scans')
+        top.transient(self.root)
+        frame = ttk.Frame(top, padding=18)
+        frame.pack(fill='both', expand=True)
+        frame.columnconfigure(0, weight=1)
+        ttk.Label(frame, text='Compare saved scans', font=('Segoe UI', 15, 'bold'),
+                  foreground='#18365D').grid(row=0, columnspan=2, sticky='w')
+        hint = (f'{len(runs)} saved scans for {site.name}' if runs else
+                'Browse to two scan folders containing report.json and file-inventory.json.')
+        ttk.Label(frame, text=hint).grid(row=1, columnspan=2, sticky='w', pady=(3, 10))
+        choices = {stamp_text(p.name) + '   •   ' + p.name[-6:]: p for p in runs}
+        selected = [tk.StringVar(), tk.StringVar(value=next(iter(choices), ''))]
+        def browse(index):
+            path = filedialog.askdirectory(parent=top, title='Choose a scan folder', mustexist=True,
+                                           initialdir=site if site.is_dir() else evidence)
+            if path:
+                if not all((Path(path) / name).is_file() for name in ('report.json', 'file-inventory.json')):
+                    messagebox.showwarning('Baseline', 'Choose a single scan folder containing report.json and file-inventory.json.', parent=top)
+                    return
+                selected[index].set(path)
+        for i, title in enumerate(('Trusted baseline', 'Scan to check')):
+            ttk.Label(frame, text=title, font=('Segoe UI', 10, 'bold')).grid(row=2+i*2, sticky='w')
+            box = ttk.Combobox(frame, textvariable=selected[i], values=list(choices), state='readonly', width=56)
+            box.grid(row=3+i*2, column=0, sticky='ew', pady=(4, 12))
+            ttk.Button(frame, text='Browse…', command=lambda n=i: browse(n)).grid(row=3+i*2, column=1, padx=(8, 0), pady=(4, 12))
+        ttk.Label(frame, text='Use two scans of the same site. Choose a baseline you trust. Identical findings '
+                  'can move to Info even if the earlier copy was infected.', foreground='#874800',
+                  wraplength=455).grid(row=6, columnspan=2, sticky='w')
+        ttk.Label(frame, text='Works offline. Both original scans stay unchanged.', foreground='#087453'
+                  ).grid(row=7, columnspan=2, sticky='w', pady=(8, 16))
+        def compare():
+            if not all(v.get() for v in selected):
+                messagebox.showinfo('Baseline', 'Choose both scan folders.', parent=top)
+                return
+            first, second = (choices.get(v.get(), Path(v.get())).resolve() for v in selected)
+            if first == second:
+                messagebox.showinfo('Baseline', 'Choose two different scans.', parent=top)
+                return
+            output = evidence / 'comparisons' / (time.strftime('%Y%m%d-%H%M%S') + '-' + os.urandom(3).hex())
+            def done(code):
+                if code == 0:
+                    self.show_page(output / 'comparison.html')
+                else:
+                    self.status.set('Comparison stopped. See the activity log below.')
+            top.destroy()
+            self.run(worker_command('compare-saved') + ['--baseline', str(first), '--current', str(second),
+                     '--output', str(output)], 'Comparing saved scans', done)
+        ttk.Button(frame, text='Cancel', command=top.destroy).grid(row=8, column=0, sticky='e', padx=8)
+        ttk.Button(frame, text='Compare', command=compare).grid(row=8, column=1)
+        top.bind('<Escape>', lambda event: top.destroy())
+        top.grab_set()
+
     def about(self):
         window = tk.Toplevel(self.root)
         window.withdraw()
@@ -326,10 +396,29 @@ class App:
         author.pack(side='left')
         tk.Label(window, text='Support / Feature Requests / Bug Reports', bg=white, fg=navy,
                  font=('Segoe UI', 10, 'bold')).pack(padx=25, pady=(19, 10))
-        contact = tk.Button(window, text='Get in touch  ↗', font=('Segoe UI', 10, 'bold'), bg=green, fg=white,
+        def open_guide():
+            try:
+                os.startfile(str(WINDOWS_GUIDE))
+            except FileNotFoundError:
+                messagebox.showwarning('Windows User Guide',
+                                       'Extract the full portable ZIP again. Keep Windows User Guide.pdf '
+                                       'beside Start WP Sentinel.bat.', parent=window)
+            except OSError:
+                messagebox.showwarning('Windows User Guide',
+                                       f'Choose a PDF reader to open this file:\n\n{WINDOWS_GUIDE}', parent=window)
+
+        actions = tk.Frame(window, bg=white)
+        actions.pack(pady=(0, 18))
+        contact = tk.Button(actions, text='Get in touch  ↗', font=('Segoe UI', 10, 'bold'), bg=green, fg=white,
                             activebackground='#055E43', activeforeground=white, cursor='hand2', relief='flat',
                             bd=0, padx=16, pady=5, command=lambda: visit('https://wp-sentinel.co.uk/#contact'))
-        contact.pack(pady=(0, 18))
+        contact.pack(side='left')
+        if os.name == 'nt' and HERE.name == 'app' and Path(sys.base_prefix) == HERE / 'runtime':
+            guide = tk.Button(actions, text='User Guide (PDF)', font=('Segoe UI', 10, 'bold'),
+                              bg='#E6EEF7', fg=navy, activebackground='#D5E3F3', activeforeground=navy,
+                              cursor='hand2', relief='flat', bd=0, padx=12, pady=5, command=open_guide)
+            guide.pack(side='left', padx=(10, 0))
+            guide.bind('<Return>', lambda event: event.widget.invoke())
         footer = tk.Frame(window, bg='#F0F4F8', padx=15, pady=10)
         footer.pack(fill='x')
         tk.Label(footer, text='Copyright © - 2026 Robert Palmer', font=('Segoe UI', 9),
@@ -866,7 +955,7 @@ def stamp_text(name):
     """batch-20261105T100000Z-abcdef or 20261105T100000Z-abcdef as 05 Nov 2026 10:00 UTC."""
     match = re.search(r'(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})', name)
     months = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split()
-    return f'{match[3]} {months[int(match[2]) - 1]} {match[1]} {match[4]}:{match[5]} UTC' if match else name
+    return f'{match[3]} {months[int(match[2]) - 1]} {match[1]} {match[4]}:{match[5]} UTC' if match and 1 <= int(match[2]) <= 12 else name
 
 class ListWindow:
     """Quarantine or clean copies for the files a scan found, and undoing either. Every step runs sentinel-remote.py,

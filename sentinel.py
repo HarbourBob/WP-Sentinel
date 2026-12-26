@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 import urllib.error
 
-VERSION = '0.26.10'
+VERSION = '0.26.14'
 
 def progress(stage, done=0, total=0):
     print(f'WPS-PROGRESS {stage} {done} {total}', flush=True)
@@ -70,7 +70,7 @@ ROOT_PHP_FILES = {'index.php', 'wp-activate.php', 'wp-blog-header.php', 'wp-comm
 WP_CONTENT_PHP_FILES = {'index.php', 'advanced-cache.php', 'db.php', 'db-error.php', 'install.php', 'maintenance.php', 'object-cache.php',
                         'php-error.php', 'fatal-error-handler.php', 'sunrise.php', 'blog-deleted.php', 'blog-inactive.php', 'blog-suspended.php'}
 STRING_TRICK = re.compile(r'''\\x[0-9a-fA-F]|\\[0-7]{2}|['"]\s*\.\s*['"]''')
-COMMENT_ONLY_PHP = re.compile(rb'\s*<\?php(?:\s|//[^\n]*|\#[^\n]*|/\*.*?\*/)*(?:\?>\s*)?', re.S)
+COMMENT_ONLY_PHP = re.compile(rb'\s*<\?php(?=\s|\?>|$)(?:\s|(?://|#(?!\[))(?=(?P<line>(?:(?!\?>)[^\r\n])*))(?P=line)|/\*(?:[^*]|\*(?!/))*\*/)*(?:\?>\s*)?')
 _rule_pack = None
 
 def load_rules(path=None):
@@ -89,11 +89,16 @@ def load_rules(path=None):
             raise ValueError('Invalid rule: ' + str(rule.get('id')))
         seen.add(rule['id'])
         flags = re.I | (re.M if 'm' in rule.get('flags', '') else 0)
-        compiled.append(dict(rule, patterns=[re.compile(expand(item), flags) for item in rule['all']]))
+        entry = dict(rule, patterns=[re.compile(expand(item), flags) for item in rule['all']])
+        if rule.get('starts'):
+            if len(rule['all']) != 1:
+                raise ValueError('Rule with starts needs exactly one pattern: ' + rule['id'])
+            entry['anchor'] = re.compile('|'.join(re.escape(item) for item in rule['starts']))
+        compiled.append(entry)
     for rule in pack['database_rules']:
         if rule['severity'] not in SEVERITIES or not isinstance(rule['pattern'], str):
             raise ValueError('Invalid database rule: ' + str(rule.get('id')))
-    _rule_pack = dict(version=pack['version'], file_rules=compiled, database_rules=pack['database_rules'])
+    _rule_pack = dict(version=pack['version'], file_rules=compiled, database_rules=pack['database_rules'], by_kind={})
     return _rule_pack
 
 def normalize_php(text):
@@ -103,22 +108,36 @@ def normalize_php(text):
     text = re.sub(r'\\x([0-9a-fA-F]{1,2})|\\([0-7]{1,3})', unescape, text)
     return re.sub(r'''['"]\s*\.\s*['"]''', '', text)
 
+def find_from_anchor(rule, text, lowered):
+    """The first match, trying the pattern only where one of the rule's opening words occurs."""
+    pattern, found = rule['patterns'][0], rule['anchor'].search(lowered)
+    while found:
+        match = pattern.match(text, found.start())
+        if match:
+            return match
+        found = rule['anchor'].search(lowered, found.start() + 1)
+    return None
+
 def detect(text, kinds=('php', 'js', 'htaccess'), location=''):
     findings = []
     normalized = None
     lowered = text.lower()
-    for rule in (_rule_pack or load_rules())['file_rules']:
-        if not set(rule['applies_to']) & set(kinds):
-            continue
-        if location.startswith(tuple(rule.get('exclude_paths', ('\0',)))):
+    pack = _rule_pack or load_rules()
+    key = frozenset(kinds)
+    if key not in pack['by_kind']:
+        pack['by_kind'][key] = [r for r in pack['file_rules'] if not key.isdisjoint(r['applies_to'])]
+    for rule in pack['by_kind'][key]:
+        if 'exclude_paths' in rule and location.startswith(tuple(rule['exclude_paths'])):
             continue
         if 'only_paths' in rule and not location.startswith(tuple(rule['only_paths'])):
             continue
         # A plain text check first: far quicker than running a pattern over a whole file.
         if 'literals' in rule and not any(item in lowered for item in rule['literals']):
             continue
+        if 'also_literals' in rule and not all(any(item in lowered for item in group) for group in rule['also_literals']):
+            continue
         if rule.get('scope') == 'normalized':
-            if len(text) > 5242880 or not STRING_TRICK.search(text):
+            if len(text) > 5242880 or ('\\' not in text and '.' not in text) or not STRING_TRICK.search(text):
                 continue
             if normalized is None:
                 # Compare each string expression independently; a plain name elsewhere
@@ -130,7 +149,11 @@ def detect(text, kinds=('php', 'js', 'htaccess'), location=''):
                    for before, after in normalized):
                 findings.append(dict(rule=rule['id'], severity=rule['severity'], reason=rule['reason'], line=None))
             continue
-        matches = [pattern.search(text) for pattern in rule['patterns']]
+        # Lower-casing can lengthen a few characters; positions then differ, so search normally.
+        if 'anchor' in rule and len(lowered) == len(text):
+            matches = [find_from_anchor(rule, text, lowered)]
+        else:
+            matches = [pattern.search(text) for pattern in rule['patterns']]
         if all(matches):
             findings.append(dict(rule=rule['id'], severity=rule['severity'], reason=rule['reason'], line=text.count('\n', 0, matches[0].start()) + 1))
     return findings
@@ -237,8 +260,8 @@ def file_kinds(suffix, name, data):
     kinds = []
     # JavaScript, stylesheets, text and images only get PHP rules if they contain a PHP marker.
     # Minified bundles are the bulk of a typical site and PHP cannot run from them otherwise.
-    lowered = data.lower()
-    if suffix in PHP_SUFFIXES or suffix in {'.inc', '.ini', '.conf'} or name == '.htaccess' or b'<?php' in lowered or b'<?=' in lowered:
+    if (suffix in PHP_SUFFIXES or suffix in {'.inc', '.ini', '.conf'} or name == '.htaccess'
+            or (b'<?' in data and (b'<?=' in data or b'<?php' in data.lower()))):
         kinds.append('php')
     if suffix in SCRIPT_SUFFIXES or suffix in PHP_SUFFIXES:
         kinds.append('js')
@@ -355,18 +378,23 @@ def scan_files(root, max_bytes, max_files, inventory=None, separate_sites=(), co
                 empty.add(component)
         safe_dirs = []
         for name in dirs:
-            details = lstat_or_none(Path(folder, name))
-            observed(Path(folder, name).relative_to(root).as_posix(), 'directory', details)
-            if Path(folder, name).is_symlink():
+            directory = Path(folder, name)
+            relative = '/'.join((*parts, name))
+            details = lstat_or_none(directory)
+            if details is None:
+                skipped['unreadable'] += 1
+                directory_gap(relative)
+                continue
+            observed(relative, 'directory', details)
+            if stat.S_ISLNK(details.st_mode):
                 skipped['symlinks'] += 1
-                relative = Path(folder, name).relative_to(root).as_posix()
                 observed(relative, 'symlink-directory', details)
                 directory_gap(relative)
-                symlink_finding(Path(folder, name), relative)
-            elif Path(folder, name).relative_to(root).as_posix() in separate_sites:
+                symlink_finding(directory, relative)
+            elif relative in separate_sites:
                 # Its own scan covers it. The gap keeps comparisons honest about this folder.
-                directory_gap(Path(folder, name).relative_to(root).as_posix())
-                limitations.append('Not inspected here because it is scanned as its own site: ' + Path(folder, name).relative_to(root).as_posix())
+                directory_gap(relative)
+                limitations.append('Not inspected here because it is scanned as its own site: ' + relative)
             else:
                 safe_dirs.append(name)
         dirs[:] = sorted(safe_dirs)
@@ -376,19 +404,19 @@ def scan_files(root, max_bytes, max_files, inventory=None, separate_sites=(), co
                 break
             visited += 1
             path = Path(folder, name)
-            rel = path.relative_to(root).as_posix()
+            rel = '/'.join((*parts, name))
             observed(rel, 'unreadable-or-changed')
             try:
-                if path.is_symlink():
-                    observed(rel, 'symlink', lstat_or_none(path))
+                before = path.lstat()
+                if stat.S_ISLNK(before.st_mode):
+                    observed(rel, 'symlink', before)
                     skipped['symlinks'] += 1
                     symlink_finding(path, rel)
                     continue
-                if not path.is_file():
+                if not stat.S_ISREG(before.st_mode):
                     skipped['nonregular'] += 1
-                    observed(rel, 'nonregular', lstat_or_none(path))
+                    observed(rel, 'nonregular', before)
                     continue
-                before = path.stat()
                 if before.st_size > max_bytes:
                     skipped['oversized'] += 1
                     observed(rel, 'oversized', before)
@@ -396,7 +424,6 @@ def scan_files(root, max_bytes, max_files, inventory=None, separate_sites=(), co
                     findings.extend(oversized_findings(path, rel, name, max_bytes))
                     continue
                 flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_BINARY', 0) | getattr(os, 'O_NONBLOCK', 0)
-                import stat
                 with os.fdopen(os.open(path, flags), 'rb') as stream:
                     opened = os.fstat(stream.fileno())
                     if not stat.S_ISREG(opened.st_mode):
@@ -414,14 +441,19 @@ def scan_files(root, max_bytes, max_files, inventory=None, separate_sites=(), co
                     skipped['changed'] += 1
                     observed(rel, 'changed-during-read', after)
                     continue
-                observed(rel, 'hashed', opened, bytes=len(data), sha256=hashlib.sha256(data).hexdigest())
+                digest = None
+                if inventory is not None:
+                    digest = hashlib.sha256(data).hexdigest()
+                    observed(rel, 'hashed', opened, bytes=len(data), sha256=digest)
                 files[rel] = hashlib.md5(data).hexdigest()
                 if report and (len(files) == 1 or len(files) % 100 == 0):
                     report('files', len(files))
                 # Contents stay in memory: only rule names, line numbers and hashes are recorded,
                 # which is what makes it safe to include configuration files holding secrets.
-                text = data.decode('utf-8', errors='replace')
-                matches = detect(text, file_kinds(path.suffix.lower(), name, data), rel)
+                kinds = file_kinds(path.suffix.lower(), name, data)
+                # Most of a site is images and styles that no rule applies to, so leave those as bytes.
+                text = data.decode('utf-8', errors='replace') if kinds or name in {'.user.ini', 'php.ini'} else ''
+                matches = detect(text, kinds, rel) if kinds else []
                 if rel.startswith('wp-content/uploads/'):
                     marker = upload_marker_finding(data, path.suffix.lower(), matches)
                     if marker:
@@ -434,7 +466,9 @@ def scan_files(root, max_bytes, max_files, inventory=None, separate_sites=(), co
                         item['reason'] += ' Wordfence keeps firewall data here. Check this file against your Wordfence installation.'
                     if rel.endswith('/admin-site-enhancements-pro/includes/premium/code-snippets-manager/code-snippets-manager.php'):
                         item['reason'] += ' This plugin runs saved snippets. Compare the file with the same release from its publisher.'
-                    findings.append(dict(item, source='file', location=rel, sha256=hashlib.sha256(data).hexdigest()))
+                    if digest is None:
+                        digest = hashlib.sha256(data).hexdigest()
+                    findings.append(dict(item, source='file', location=rel, sha256=digest))
             except (OSError, ValueError):
                 skipped['unreadable'] += 1
         if stopped:
@@ -446,7 +480,7 @@ def scan_files(root, max_bytes, max_files, inventory=None, separate_sites=(), co
         empty_components.update(empty)
     # WordPress also accepts wp-config.php one directory above the site root.
     outer = root.parent / 'wp-config.php'
-    if not (root / 'wp-config.php').exists() and outer.is_file() and not outer.is_symlink() and outer.stat().st_size <= max_bytes:
+    if (root / 'wp-includes').is_dir() and not (root / 'wp-config.php').exists() and outer.is_file() and not outer.is_symlink() and outer.stat().st_size <= max_bytes:
         try:
             for item in detect(outer.read_bytes().decode('utf-8', errors='replace'), ('php',), '../wp-config.php'):
                 findings.append(dict(item, source='file', location='../wp-config.php'))
@@ -507,6 +541,131 @@ def mark_verified(findings, verified):
                 and finding.get('rule') in heuristics and finding.get('severity') in ('high', 'medium', 'review')):
             finding.update(original_severity=finding['severity'], severity='info', verified_official=True,
                            reason='Verified official: this file matches the official copy, so the match below is the original code, not an addition. ' + finding.get('reason', ''))
+
+def load_baseline(path, root):
+    """Read an earlier report, and its inventory when there is one, to compare this scan with."""
+    path = path.resolve()
+    if root is not None and inside(path, root):
+        raise ValueError('Keep the baseline report outside the website')
+    folder = path if path.is_dir() else path.parent
+    if path != folder and path.name != 'report.json':
+        raise ValueError('Choose the report folder or report.json')
+    def read(name):
+        file = folder / name
+        details = file.lstat()
+        if not stat.S_ISREG(details.st_mode):
+            raise ValueError(name + ' must be a regular file')
+        if details.st_size > 256 * 1024 * 1024:
+            raise ValueError(name + ' exceeds 256 MiB')
+        value = json.loads(file.read_text(encoding='utf-8-sig'))
+        if not isinstance(value, dict):
+            raise ValueError(name + ' is not a Sentinel file')
+        return value
+    report = read('report.json')
+    if not isinstance(report.get('findings'), list) or not isinstance(report.get('rules_version'), str):
+        raise ValueError('report.json is not a Sentinel scan report')
+    seen = {}
+    for item in report['findings']:
+        if not isinstance(item, dict) or not item.get('sha256') or item.get('content_complete') is False:
+            continue
+        severity = item.get('original_severity', item.get('severity'))
+        if severity in SEVERITIES:
+            key = tuple(str(item.get(name)) for name in ('source', 'location', 'rule', 'sha256'))
+            seen[key] = min(SEVERITIES.index(severity), seen.get(key, len(SEVERITIES)))
+    inventory = read('file-inventory.json') if report.get('file_inventory') is not None else None
+    if inventory is not None and (inventory.get('format') != 'sentinel-file-inventory-1' or inventory.get('status') != 'finished'
+                                  or not isinstance(inventory.get('entries'), dict) or not isinstance(inventory.get('uninspected_directories', []), list)
+                                  or not all(isinstance(entry, dict) for entry in inventory['entries'].values())):
+        raise ValueError('file-inventory.json is not a finished Sentinel inventory')
+    gaps = set()
+    if inventory is not None:
+        metadata = report['file_inventory']
+        if (not isinstance(metadata, dict) or inventory.get('site_root') != report.get('site_root')
+                or not report.get('site_root') or metadata.get('filename') != 'file-inventory.json'
+                or not all(isinstance(gap, str) for gap in inventory.get('uninspected_directories', []))):
+            raise ValueError('Inventory does not match the baseline report')
+        gaps.update(inventory.get('uninspected_directories', []))
+        hashed = 0
+        for entry in inventory['entries'].values():
+            if entry.get('status') == 'hashed':
+                hashed += 1
+                if not re.fullmatch('[0-9a-f]{64}', str(entry.get('sha256', ''))):
+                    raise ValueError('Invalid baseline inventory digest')
+        if hashed != metadata.get('hashed_files'):
+            raise ValueError('Baseline inventory file count does not match report.json')
+        # A conflicting or incomplete inventory must never silence a finding.
+        seen = {key: rank for key, rank in seen.items()
+                if inventory['entries'].get(key[1], {}).get('status') == 'hashed'
+                and inventory['entries'][key[1]]['sha256'] == key[3]}
+    return dict(folder=str(folder), report=report, seen=seen, inventory=inventory, gaps=gaps)
+
+def baseline_state(baseline, path, digest):
+    """new, changed or same; None when the earlier scan cannot say."""
+    inventory = baseline['inventory']
+    if inventory is None:
+        return None
+    entry = inventory['entries'].get(path)
+    if entry is not None:
+        if entry.get('status') != 'hashed':
+            return None
+        return 'same' if entry.get('sha256') == digest else 'changed'
+    if inventory.get('file_limit_reached') is not False or inventory.get('traversal_scope_known') is not True:
+        return None
+    gaps = baseline['gaps']
+    if gaps:
+        if '' in gaps or '.' in gaps:
+            return None
+        while path:
+            if path in gaps:
+                return None
+            path = path.rpartition('/')[0]
+    return 'new'
+
+def apply_baseline(findings, baseline, inventory, output=None):
+    """Set aside findings already seen for identical content, and bring new must-use plugins forward.
+
+    A finding is only set aside when path, rule and SHA-256 all match, and the earlier scan ranked it at least as high.
+    """
+    known = 0
+    for finding in findings:
+        digest, severity = finding.get('sha256'), finding.get('severity')
+        if not digest or severity not in SEVERITIES or finding.get('content_complete') is False or finding.get('source') != 'file':
+            continue
+        state = baseline_state(baseline, finding['location'], digest)
+        if state in ('new', 'changed'):
+            finding.update(since_baseline=state, reason=f'{state.capitalize()} since the baseline scan. ' + finding.get('reason', ''))
+            if finding['rule'] in ('must-use-plugin-entry', 'empty-mu-plugin') and severity != 'high':
+                finding.update(original_severity=severity, severity='high')
+            continue
+        if severity == 'info':
+            continue
+        key = tuple(str(finding.get(name)) for name in ('source', 'location', 'rule', 'sha256'))
+        if baseline['seen'].get(key, len(SEVERITIES)) <= SEVERITIES.index(severity):
+            known += 1
+            finding.update(original_severity=severity, severity='info', baseline_known=True,
+                           reason='In the baseline: the same content had the same finding in the baseline scan. ' + finding.get('reason', ''))
+            continue
+    code, other = [], []
+    unknown = 0
+    for path, entry in inventory.get('entries', {}).items():
+        if entry['status'] != 'hashed' or baseline['inventory'] is None:
+            continue
+        state = baseline_state(baseline, path, entry['sha256'])
+        if state is None:
+            unknown += 1
+        if state not in ('new', 'changed'):
+            continue
+        name = path.rpartition('/')[2]
+        group = code if Path(name).suffix.lower() in PHP_SUFFIXES or name in {'.htaccess', '.user.ini', 'php.ini'} else other
+        group.append(dict(path=path, state=state, bytes=entry['bytes'], sha256=entry['sha256']))
+    code.sort(key=lambda item: (not item['path'].startswith('wp-content/mu-plugins/'), item['state'] != 'new', item['path']))
+    other.sort(key=lambda item: (item['state'] != 'new', item['path']))
+    if output is not None and (code or other):
+        write_atomic(output / 'baseline-changes.json', json.dumps(dict(code=code, other=other), indent=2))
+    return dict(status='compared', baseline=baseline['folder'], created_utc=baseline['report'].get('created_utc'),
+                unknown_total=unknown, changed_other_total=len(other), changed_other=other[:100],
+                rules_version=baseline['report']['rules_version'], known_findings=known, inventory_compared=baseline['inventory'] is not None,
+                changed_code_total=len(code), changed_code=code[:500])
 
 def check_core(root, hashes, version, locale, verified=None, report=None):
     verified = set() if verified is None else verified
@@ -867,7 +1026,7 @@ def wp_config_path(root):
     """WordPress also allows wp-config.php one level up, unless that folder is another install."""
     if (root / 'wp-config.php').is_file():
         return root / 'wp-config.php'
-    if (root.parent / 'wp-config.php').is_file() and not (root.parent / 'wp-settings.php').exists():
+    if (root / 'wp-includes').is_dir() and (root.parent / 'wp-config.php').is_file() and not (root.parent / 'wp-settings.php').exists():
         return root.parent / 'wp-config.php'
     raise RuntimeError('wp-config.php was not found.')
 
@@ -1161,7 +1320,17 @@ def render_report(report, report_path, profile, show_commands=True):
     for level in levels:
         number = reviewed if level == 'reviewed' else counts.get(level, 0)
         page.append(f'<div class="card {level}"><b>{number}</b>{labels[level]}<br><small>{escape(advice[level])}</small></div>')
-    page.append('</div><section><h2>Findings</h2><div class="controls">')
+    page.append('</div>')
+    compared = report.get('checks', {}).get('baseline')
+    if isinstance(compared, dict) and compared.get('status') == 'compared':
+        if compared.get('desktop'):
+            page.append(f"<h2>Offline comparison</h2><p>Trusted baseline: <code>{escape(compared['baseline'])}</code>"
+                        f"<br>Scan checked: <code>{escape(compared['desktop'])}</code></p>"
+                        "<p>Only this view changes priorities. The original reports and review decisions are unchanged.</p>")
+            page.extend('<p><strong>' + escape(note) + '</strong></p>' for note in compared.get('warnings', []))
+        page.append('<p><a href="#baseline">Compared with the baseline</a> · Repeated findings moved to Info: '
+                    + escape(compared['known_findings']) + '</p>')
+    page.append('<section><h2>Findings</h2><div class="controls">')
     for level in levels:
         checked = '' if level in ('info', 'reviewed') else ' checked'
         page.append(f'<label><input type="checkbox" data-level="{level}"{checked}> {labels[level]}</label>')
@@ -1197,6 +1366,20 @@ def render_report(report, report_path, profile, show_commands=True):
                 page.append(f'<div class="meta">{escape(names[name])}</div><div class="cmd"><code>{escape(command)}</code><button type="button" data-copy="{escape(command)}">Copy</button></div>')
             page.append('</details>')
         page.append('</article>')
+    if isinstance(compared, dict) and compared.get('status') == 'compared':
+        page.append(f"</section><section id='baseline'><h2>Compared with the baseline</h2><p>Identical findings moved to Info: {escape(compared['known_findings'])}.</p>")
+        if compared['inventory_compared']:
+            page.append(f"<p>New or changed PHP and server configuration files: {escape(compared['changed_code_total'])}. This includes files with no rule match. Updates can also cause changes.</p>")
+            if compared['changed_code']:
+                page.append('<ul>' + ''.join(f"<li>{escape(item['state'].capitalize())}: <code>{escape(item['path'])}</code> ({escape(item['bytes'])} bytes)</li>" for item in compared['changed_code']) + '</ul>')
+            if compared.get('changed_other'):
+                page.append(f"<details open><summary>Other new or changed files ({escape(compared['changed_other_total'])})</summary><ul>")
+                page.extend(f"<li>{escape(item['state'].capitalize())}: <code>{escape(item['path'])}</code> ({escape(item['bytes'])} bytes)</li>" for item in compared['changed_other'])
+                page.append('</ul></details>')
+            if 'changed_other_total' in compared and (compared['changed_code_total'] or compared['changed_other_total']):
+                page.append('<p>Showing up to 500 PHP or configuration files and 100 other files. See <code>baseline-changes.json</code> in the scan output for all additions and changes with comparable hashes. Deleted files are outside this comparison.</p>')
+        else:
+            page.append('<p>The baseline has no file inventory, so new and changed files could not be listed.</p>')
     page.append('</section><section><h2>Coverage and limitations</h2><p>Read this before relying on the results: anything listed here was not fully checked.</p><ul>')
     page.extend('<li>' + escape(item) + '</li>' for item in report['limitations'])
     page.append('</ul><details><summary>Check results</summary><pre>' + escape(json.dumps(report['checks'], indent=2)) + '</pre></details>')
@@ -1246,14 +1429,21 @@ def main():
     parser.add_argument('--persistence', action='store_true', help='Inventory common startup files and PHP configuration markers')
     parser.add_argument('--account-cron', action='store_true', help='Also list current SSH account crontab with command text redacted; implies --persistence')
     parser.add_argument('--separate-site', action='append', default=[], help='Repeatable: folder relative to --root that is scanned as its own site, so is skipped here')
+    parser.add_argument('--baseline', type=Path, help='Report folder from an earlier scan of a copy you trust. Findings already there for identical content drop to info; new and changed code is listed')
     args = parser.parse_args()
     if any(item.startswith('/') or '\\' in item or '..' in item.split('/') for item in args.separate_site):
         parser.error('--separate-site must be a plain path relative to --root.')
     root, output = args.root.resolve(), args.output.resolve()
     if args.db_from_wp_config and args.db_credentials:
         parser.error('Use only one of --db-from-wp-config and --db-credentials.')
-    if not root.is_dir() or not (root / 'wp-includes').is_dir():
-        parser.error('--root must identify a WordPress installation with wp-includes.')
+    content_only = not (root / 'wp-includes').is_dir() and (root / 'wp-content').is_dir()
+    if not root.is_dir() or not ((root / 'wp-includes').is_dir() or content_only):
+        parser.error('--root must be a WordPress folder: one holding wp-includes, or at least wp-content for an unpacked backup.' +
+                     (' This looks like wp-content itself; use the folder above it.' if (root / 'plugins').is_dir() or (root / 'themes').is_dir() else ''))
+    if content_only and args.core_version:
+        parser.error('--core-version needs the WordPress core files, and this folder has no wp-includes.')
+    if content_only and args.db_from_wp_config and not (root / 'wp-config.php').is_file():
+        parser.error('This partial backup has no wp-config.php in its root. A parent configuration cannot be used for a backup.')
     if inside(output, root) or output.exists():
         parser.error('--output must be a NEW directory outside the website.')
     if not 1 <= args.max_file_mb <= 50 or not 1 <= args.max_files <= 1000000 or not 1 <= args.db_row_limit <= 100000:
@@ -1264,10 +1454,16 @@ def main():
         pack = load_rules(args.rules)
     except (OSError, ValueError, KeyError, TypeError, re.error) as error:
         parser.error('Could not load the rule pack: ' + str(error))
+    try:
+        baseline = load_baseline(args.baseline, root) if args.baseline else None
+    except (OSError, ValueError) as error:
+        parser.error('Could not load the baseline: ' + str(error))
     os.umask(0o077)
     output.mkdir(parents=True, mode=0o700)
+    if content_only:
+        print('No wp-includes here: scanning as a wp-content backup. WordPress core files are not covered.', flush=True)
     print('Scanning files with rule pack ' + pack['version'] + '. No website files will be modified.', flush=True)
-    file_inventory = {} if args.file_inventory else None
+    file_inventory = {} if args.file_inventory or baseline else None
     file_coverage = {}
     empty_components = set()
     emit = progress if args.progress else None
@@ -1284,6 +1480,8 @@ def main():
             os.fsync(stream.fileno())
         os.replace(pending, output / 'file-inventory.json')
         print('File inventory saved: ' + str(output / 'file-inventory.json'), flush=True)
+    if content_only:
+        limitations.append('This folder has wp-content but no wp-includes, so it was scanned as a partial backup. WordPress core files were not checked.')
     checks = {'core': 'not requested', 'database': 'not requested', 'plugins': 'not requested',
               'files': file_coverage}
     verified = set()
@@ -1407,6 +1605,13 @@ def main():
                 finding['content_complete'] = True
         except OSError:
             pass
+    if baseline:
+        checks['baseline'] = apply_baseline(findings, baseline, file_inventory, output)
+        if checks['baseline']['unknown_total']:
+            limitations.append(f"{checks['baseline']['unknown_total']} inspected files could not be compared because baseline coverage was incomplete.")
+        limitations.append('A baseline was used. Findings it already held for identical content are shown as info, so anything harmful already in the baseline copy could be overlooked. Use only a copy you trust.')
+        print(f"Baseline: {checks['baseline']['known_findings']} known findings set aside; {checks['baseline']['changed_code_total']} new or changed PHP or configuration files." if baseline['inventory'] is not None
+              else f"Baseline: {checks['baseline']['known_findings']} known findings set aside. It has no file inventory, so new files were not listed.", flush=True)
     # Most important first. Finding numbers in the report and commands follow this order.
     findings.sort(key=lambda item: SEVERITIES.index(item['severity']) if item['severity'] in SEVERITIES else len(SEVERITIES))
     priorities = {level: sum(item['severity'] == level for item in findings) for level in SEVERITIES}

@@ -1,4 +1,4 @@
-WORDPRESS SENTINEL 0.26.0 — RULES AND HOW TO READ FINDINGS
+WORDPRESS SENTINEL 0.26.14 — RULES AND HOW TO READ FINDINGS
 
 PRIORITIES
 
@@ -20,6 +20,49 @@ those checks to run: on a scan without them, the same file keeps its normal prio
 Your own --reference ZIPs do not count. Theme copies rest on the HTTPS download alone,
 because WordPress.org publishes no theme checksums. Official does not mean safe to
 keep: an out-of-date plugin can match its official copy and still be vulnerable.
+
+COMPARING WITH A CLEAN COPY
+
+If you have a backup from before the trouble started, scan it first, then name that
+report folder when scanning the suspect copy:
+
+  python3 -I -S sentinel.py --root /private/clean --output /private/report-clean --persistence --file-inventory
+  python3 -I -S sentinel.py --root /private/suspect --output /private/report-suspect --persistence --file-inventory --baseline /private/report-clean
+
+The two copies can be in different folders. Use the same Sentinel version and the same
+switches for both. With --baseline:
+
+  - A finding drops to info when the clean report had the same finding, for the same
+    path and identical content, at the same or a higher priority. It stays in the
+    report with its original priority recorded. Any change to the file brings it back.
+  - New and changed files with findings say so, and new or changed must-use plugins
+    become high.
+  - Choose Compared with the baseline near the top of report.html. The first
+    list covers PHP and server configuration files, with must-use plugins first.
+    Other additions and changes appear below, including images, scripts and logs.
+    This needs --file-inventory on the clean scan. Keep that inventory and its
+    report together. A missing or inconsistent inventory can stop the comparison.
+  - The page shows up to 500 code/configuration paths and 100 other paths.
+    When there are changes, baseline-changes.json beside the report contains
+    the full lists with sizes and SHA-256 hashes. Only files hashed in the
+    current scan can appear. Paths outside the earlier scan's coverage are
+    uncertain. Check both reports for skipped files. Deletions are not listed.
+
+Only use a copy you trust. Anything harmful already in it could be set aside too.
+Select Info in the findings filters to see repeated findings. A template engine
+such as Twig can legitimately run generated PHP. Check the exact release before
+marking a finding benign. No vendor directory is excluded.
+
+Without a clean copy, record a review for a finding you have checked. See
+MANAGEMENT.txt. Sentinel does not skip files because of a library's name or path:
+malware could simply use the same one.
+
+UNPACKED BACKUPS
+
+--root can be a folder that holds wp-content but no wp-includes. Core files are then
+listed as not covered, and the scan ends with exit code 3. Name the folder above
+wp-content, not wp-content itself. A partial backup scan ignores wp-config.php
+in the parent folder. Exit code 3 also covers other gaps, so read the limitations.
 
 WHAT IS CHECKED
 
@@ -47,6 +90,11 @@ popular plugins (33,694 files). 6 files were flagged (0.018%): 0 high, 4 medium,
 2 review. Each is explainable, such as a real eval in an older library. The rules
 were tuned against this same set, so expect somewhat more on other plugins and themes,
 and on custom code.
+
+Those figures are for the rules of that date. In December 2026 a client's clean site of
+about 14,500 files gave 20 false alarms, mostly in PHP libraries bundled inside a
+plugin. Rules were narrowed for six of the reported patterns. One is unchanged: Twig's
+IntegrationTestCase really does run eval on a variable, so it still shows as medium.
 
 Detection: tested on small written samples only. The rules have not been measured
 against a real malware collection, so how much real malware they catch is not known.
@@ -83,6 +131,10 @@ rules.json holds "file_rules" (Python regular expressions) and "database_rules"
   literals      Optional, lower case: the rule is skipped unless the file contains one
                 of these. Far faster than running the pattern, but a wrong list makes
                 the rule miss things, so list only text every match must contain.
+  also_literals Optional: lists of lower-case text. The file must contain at least one
+                item from every list, as well as one from literals.
+  starts        Optional, lower case: every match must begin with one of these. The
+                pattern is then tried only there. Needs exactly one pattern in all.
   flags         Optional: "im" adds multi-line matching. Matching ignores case.
   scope         Optional: "normalized" matches only after joining string pieces and
                 decoding escapes in each string expression. A plain function name elsewhere

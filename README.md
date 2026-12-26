@@ -6,7 +6,12 @@ WP Sentinel scans a WordPress site and its database over SSH for signs of compro
 helps you deal with what it finds. It produces a report you can read in a browser, and it
 can move reviewed files into a private quarantine or swap them for verified clean copies.
 
-Current release: **0.26.0**
+Current release: **0.26.14**
+
+For two unpacked backups, scan the trusted copy with `--persistence --file-inventory`
+and add `--baseline` followed by its report folder when scanning the second copy.
+See [the backup comparison example](documentation/RULES.txt). Each root can
+contain just `wp-content`.
 
 Both desktop editions support named settings in **Configuration**, daily scans
 with optional email or webhook alerts in **Schedule**, and editable review lists
@@ -15,6 +20,17 @@ after a change. **Copy report path** copies the last opened report page.
 The timeline groups file activity by plugin and theme and shows observed version
 changes between remote scans. The Windows installer includes the TLS runtime
 files needed for the Wordfence feed.
+
+## Status: new and largely untested, with no guarantees
+
+This is new software, offered for testing under the [MIT licence](LICENSE), with no
+warranty. It may not work on your host, it may miss malware, and it may flag innocent
+files. It has been run on one real site. How much real malware the rules catch has not
+been measured. Try it on a staging copy before relying on it.
+
+A report with no findings does not mean there is no malware.
+
+Testers and developers are welcome. See [Contributing](#contributing).
 
 ## What it does
 

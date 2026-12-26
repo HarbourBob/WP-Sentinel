@@ -31,6 +31,10 @@ python3 -I -S sentinelctl.py --profile ../site.json file-changes --before ../rep
 A new file-changes-* folder receives file-changes.json and file-changes.html.
 The comparison is offline and does not connect to the website or database.
 
+To compare two copies kept in different folders, such as two unpacked backups, use
+scan --baseline instead; see RULES.txt. file-changes needs both inventories to come
+from the same website root.
+
 ADDED: a hashed file appeared after a completed earlier traversal that did not
 observe the path. This is an observation between scans, not proof of creation time.
 CHANGED: both reads succeeded but SHA-256 or byte size differs.

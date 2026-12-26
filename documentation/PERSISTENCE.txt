@@ -16,8 +16,26 @@ auto_prepend_file, auto_append_file, extension, and zend_extension settings for
 review. Disabled-looking none/off/empty values are ignored. It is a text check,
 not a full PHP/Apache configuration parser or effective-runtime inspection.
 
-All identified startup files/settings are review observations. Hosting support,
-firewalls, caches, and ordinary site customization may legitimately use them.
+PRIORITIES FOR MUST-USE PLUGINS
+
+WordPress runs every PHP file directly inside mu-plugins on every request, and does
+not show them among ordinary plugins. Since 0.26.12 they are ranked like this:
+
+  high    Unusual for a small loader: 100 KB or more, a very long line, a long
+          encoded-looking block, many goto statements or many escaped characters.
+          Also any file that is new or changed since a --baseline scan.
+  medium  Any other PHP file there, until you have checked it. An empty PHP file is
+          also medium (rule empty-mu-plugin): some host scanners empty a hacked file
+          rather than delete it.
+  info    A comment-only placeholder up to 4 KiB, or an identical finding in
+          the trusted baseline, subject to the matching rules in RULES.txt.
+
+An empty index.php starts at review. A new or changed file takes priority over
+the empty or placeholder classification. These ranks say what to look at first. They are
+not proof of malware, and a small plain-looking file can still be harmful.
+
+Drop-ins and settings are review observations. Hosting support, firewalls, caches,
+and ordinary site customization may legitimately use any of these files.
 Do not quarantine them solely because they appear in this inventory.
 
 --account-cron also calls crontab -l for the current SSH account. This is a read
@@ -36,7 +54,7 @@ The check does not inventory WordPress's database cron hooks, system jobs, other
 users, shell startup files, running processes, or remote scheduled services.
 
 Files for the startup inspection must have been hashed by the main bounded file
-scan. They are reread up to 1 MiB and must still match that scan hash. Symlinks and
+scan. They are reread up to 50 MiB and must still match that scan hash. Symlinks and
 changed/unreadable/oversized startup files are listed as unchecked. The mu-plugin
 top-level directory inventory is capped at 1000 entries. No includes are followed.
 Files under subdirectories may be loaded indirectly but are not automatically

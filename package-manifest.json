@@ -1,6 +1,6 @@
 {
   "format": "sentinel-package-1",
-  "release": "0.26.10",
+  "release": "0.26.14",
   "distribution": "hosting",
   "files": {
     "batch.py": {
@@ -48,8 +48,8 @@
       "sha256": "2c909aa86b3593b4c04a8c2ce85e3f45429b8a5d2347deb07c092b6b8d24d091"
     },
     "documentation/APP.txt": {
-      "bytes": 21371,
-      "sha256": "a47bbae4858ed95a5a3b8a0e3090633168fdc504dc94d130011c92d57c3f21d5"
+      "bytes": 22390,
+      "sha256": "24c9dcf96e774e0ccef370af986501105c989454d7af01339a1f22179626732e"
     },
     "documentation/AUDIT-2026-11-17.txt": {
       "bytes": 6772,
@@ -80,8 +80,8 @@
       "sha256": "bd54ddc5bfd3a615f738776f5e28c3633031526a6465319fc996dbbe5e9f0f61"
     },
     "documentation/FILE-INVENTORY.txt": {
-      "bytes": 8299,
-      "sha256": "84ecba8dfb5a94195165548caf35a17d520e4ba458e3389a4519338254e8e6fd"
+      "bytes": 8495,
+      "sha256": "a5c5024e062f4c6429db93c19b4bc23c35daa6bfb16f248e61a7066e1275b5c0"
     },
     "documentation/INSTALL.txt": {
       "bytes": 4457,
@@ -100,24 +100,24 @@
       "sha256": "51002159665aeddba8e8c93a0b72d96af93e93662b4be63b42d54d93efa13196"
     },
     "documentation/PERSISTENCE.txt": {
-      "bytes": 3458,
-      "sha256": "587662123549995939e10cdddcdf835d5f6e3a57636c3cf6137c32078f7cd8e2"
+      "bytes": 4487,
+      "sha256": "c33e2b495f773fb4b73bbaaa431e2a16936b8fe99e1fc06d6ba169c14e6c5016"
     },
     "documentation/QUARANTINE.txt": {
       "bytes": 4923,
       "sha256": "a9270317881f73b0291dcda5a4fe86c70301688cbbc0953fb8e9b1c2a6a37848"
     },
     "documentation/README.txt": {
-      "bytes": 9903,
-      "sha256": "695d360543574751791f08abcd8add928159b2a288163c64a1751d8c4496041a"
+      "bytes": 11239,
+      "sha256": "9777ca380d711606f6a032233c56416d317a623f65342fbb981147ee67493c23"
     },
     "documentation/REMOTE.txt": {
       "bytes": 13119,
       "sha256": "f084fac19eb911ec259fbf0d5b4e6f8fbb1ce2e7c98825cf45b127c167f49e4c"
     },
     "documentation/RULES.txt": {
-      "bytes": 5263,
-      "sha256": "84719074c01565d4f4562da97e7e2a8cd26f56fa5a0931889bc6e564c1f6f61f"
+      "bytes": 8459,
+      "sha256": "2ce0d0c6b5152311a7aa66db5c680759fcecdc1ee66cc49d711eaa4bec09de28"
     },
     "documentation/VULNERABILITIES.txt": {
       "bytes": 3271,
@@ -136,8 +136,8 @@
       "sha256": "3b0b6eedb571fd573c00c8f141b8295297f33c40e048d2fca3f60c9f556c4a12"
     },
     "persistence.py": {
-      "bytes": 8783,
-      "sha256": "6227a6b19c78d00584ccb116059b32fff4b19eec419d1e45b0313a4a96d7bccc"
+      "bytes": 11620,
+      "sha256": "578e8b343361b3307df321f5b0a95e6ce2391ca1bf33739715d6dfa6b5dbb1e4"
     },
     "quarantine.py": {
       "bytes": 18613,
@@ -152,24 +152,24 @@
       "sha256": "749fdfeeda85b2c141a32073a1a8080b09c3727136d7be4d7762f40543cafd70"
     },
     "rules.json": {
-      "bytes": 12384,
-      "sha256": "976ac0cd2beca32ab559fd23846c466ab7d0caa4088a8d1e7deb8a3f0484dc01"
+      "bytes": 14921,
+      "sha256": "cc9cde525a99fc6e888db27bc139acd8779a94d29cf5c76021345bf66a66af3a"
     },
     "sentinel-app.py": {
-      "bytes": 109722,
-      "sha256": "ff73525b34c09bd49387bc28700556ad632db3a70e1d0ad84619d7affc79b928"
+      "bytes": 115404,
+      "sha256": "76b6da03ea63c87d4fd054eea74fa873b0473bfaaa64eb514fa516d669f79b61"
     },
     "sentinel-remote.py": {
-      "bytes": 106541,
-      "sha256": "f48239386c362a87caf8af144ffa7df48b498c3a497572aa236194e61eb3e8a4"
+      "bytes": 110613,
+      "sha256": "3e6dffe0a413df52875968432dde2a925b9b3aff458da4552e22a30fa6dff914"
     },
     "sentinel.py": {
-      "bytes": 93086,
-      "sha256": "aa6ded4f537a88ae1629023e67e590b222c844e38ec82cb492007e08120b9d11"
+      "bytes": 106888,
+      "sha256": "7b05925dc7c6fc24f1eb803f76b0f20791c60d482133ddd4583c2cb73161a8d0"
     },
     "sentinelctl.py": {
-      "bytes": 21702,
-      "sha256": "09e9d2d4db0a5a6f6536e98c95d9194d0e5b7c7cccc7903e384822b1beed3a91"
+      "bytes": 21861,
+      "sha256": "aef5eff7976e36ebf9daed3df7bd507a89b0e632b291210cf23c513aaf7db65a"
     },
     "timeline.py": {
       "bytes": 14174,
@@ -177,7 +177,7 @@
     },
     "verify-package.py": {
       "bytes": 4263,
-      "sha256": "76b355858a4cd3c91911db30c8b8195032cf786b9c915edd49e77c71ab3a9df5"
+      "sha256": "46202d174163ea205508234bbf6407904ef6faa04b7bba459c29fa21df01deeb"
     },
     "vulns.py": {
       "bytes": 17339,

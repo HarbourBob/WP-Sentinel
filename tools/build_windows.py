@@ -129,6 +129,10 @@ def payload(temp):
 
 
 def portable(temp):
+    guide = ROOT / 'dist' / 'Is-My-Website-Hacked-Windows-Portable-0.26.14.pdf'
+    guide_name = 'Windows User Guide.pdf'
+    if not guide.is_file():
+        raise FileNotFoundError(f'Missing Windows User Guide: {guide}')
     subprocess.run([sys.executable, '-I', '-B', str(ROOT / 'verify-package.py')], check=True)
     release = re.search(r"^VERSION = '([^']+)'", (ROOT / 'sentinel.py').read_text('utf-8'), re.M)[1]
     output = ROOT / 'dist' / f'WP-Sentinel-{release}-windows-x64-portable.zip'
@@ -146,7 +150,9 @@ exit /b 1
 '''
     with zipfile.ZipFile(temp / output.name, 'w', zipfile.ZIP_DEFLATED) as archive:
         archive.writestr('Start WP Sentinel.bat', launcher.replace('\n', '\r\n'))
+        archive.write(guide, guide_name)
         archive.writestr('Read me.txt', 'Extract all files, then double-click Start WP Sentinel.bat.\r\n'
+                         'Open Windows User Guide.pdf here or choose About > User Guide (PDF) in the app.\r\n'
                          'Python is included. Remote scans need Windows OpenSSH Client.\r\n'
                          'See app\\documentation\\APP.txt for instructions. Settings and evidence\r\n'
                          'are stored in your Windows user profile. Keep this folder in place if you schedule scans.\r\n')
@@ -157,6 +163,8 @@ exit /b 1
             raise ValueError('Corrupt portable ZIP')
         archive.extractall(temp / 'Portable test')
     app = temp / 'Portable test/app'
+    if (app.parent / guide_name).read_bytes() != guide.read_bytes():
+        raise ValueError('Packaged Windows User Guide does not match the original')
     python = app / 'runtime/python.exe'
     subprocess.run([str(python), '-I', '-B', 'verify-package.py'], cwd=app, check=True)
     subprocess.run([str(python), '-I', '-B', '-c',

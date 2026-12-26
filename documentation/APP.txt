@@ -1,7 +1,24 @@
-WORDPRESS SENTINEL 0.26.10 — SCANNING, REVIEWS AND CLEAN-UP FROM A WINDOW (PROTOTYPE)
+WORDPRESS SENTINEL 0.26.14 — SCANNING, REVIEWS AND CLEAN-UP FROM A WINDOW (PROTOTYPE)
 
-Choose About beside Schedule to see the version. Click Robert Palmer to visit
+Choose About on the top menu to see the version. Click Robert Palmer to visit
 the author's website or Get in touch for support, feature requests and bug reports.
+In the Windows portable edition, choose About > User Guide (PDF) to read the
+guide offline. You can also open Windows User Guide.pdf beside Start WP Sentinel.bat.
+
+COMPARE SAVED SCANS
+
+Choose Baseline on the top menu. Pick a trusted earlier scan and the scan to
+check. The latest saved scan for this site is selected as the second scan.
+Select Compare. The comparison is local and changes neither original scan.
+Use Browse for other folders with report.json and file-inventory.json. Choose
+two sealed runs of one site or two standalone reports from the same site's
+backups. Use original scans without an existing baseline comparison.
+
+Check Compared with the baseline in the browser. Identical findings can move
+to Info in this view only, including risks present in the trusted copy.
+Each comparison is saved under comparisons in your evidence folder. Look for
+comparison.html and, if files were added or changed, baseline-changes.json.
+Scheduled scans, reviews and clean-up lists continue to use the original results.
 
 sentinel-app.py is a window for sentinel-remote.py. You fill in your site's SSH details
 once, press Scan, and the report opens in your browser. Three more windows act on what

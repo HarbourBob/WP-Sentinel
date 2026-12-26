@@ -12,6 +12,41 @@ DROPINS = ('advanced-cache.php', 'db.php', 'db-error.php', 'install.php', 'maint
            'object-cache.php', 'php-error.php', 'fatal-error-handler.php', 'sunrise.php',
            'blog-deleted.php', 'blog-inactive.php', 'blog-suspended.php')
 
+PLACEHOLDER_PHP = re.compile(rb'\s*<\?php(?=\s|\?>|$)(?:\s|(?://|#(?!\[))(?=(?P<line>(?:(?!\?>)[^\r\n])*))(?P=line)|/\*(?:[^*]|\*(?!/))*\*/)*(?:\?>\s*)?')
+READ_LIMIT = 50 * 1024 * 1024
+LARGE_MU_PLUGIN = 100 * 1024
+
+def concealment_signs(data):
+    """Traits unusual in a must-use plugin loader. They rank a file for inspection; none proves malware."""
+    signs = []
+    if len(data) >= LARGE_MU_PLUGIN:
+        signs.append(f'it is unusually large ({len(data) // 1024} KB) for a must-use plugin loader')
+    if any(len(line) >= 5000 for line in data.splitlines()):
+        signs.append('it has a very long line')
+    if re.search(rb'[A-Za-z0-9+/=]{1000}', data):
+        signs.append('it holds a long encoded-looking block')
+    if len(re.findall(rb'\bgoto\s+\w+\s*;', data)) >= 10:
+        signs.append('it jumps around with many goto statements')
+    if len(re.findall(rb'\\x[0-9a-fA-F]{2}|\\[0-7]{2,3}', data)) >= 200:
+        signs.append('it has many escaped characters')
+    return signs
+
+def mu_plugin_finding(name, data):
+    """Return rule, priority and reason. Every top-level PHP file here runs on each request."""
+    file = name.rpartition('/')[2].lower()
+    if not data.strip():
+        return 'empty-mu-plugin', 'review' if file == 'index.php' else 'medium', (
+            'Empty PHP file in the must-use plugin directory. It does nothing now, but some host scanners empty a hacked file instead of deleting it. '
+            'Ask your host what was here, and check other files changed around the same time.')
+    if len(data) <= 4096 and PLACEHOLDER_PHP.fullmatch(data):
+        return 'must-use-plugin-entry', 'info', 'Comment-only PHP file in the must-use plugin directory, usually a directory-listing placeholder.'
+    signs = concealment_signs(data)
+    if signs:
+        return 'must-use-plugin-entry', 'high', ('PHP file that WordPress loads on every request, and ' + '; '.join(signs) +
+            '. A common hiding place for backdoors. Not proof of malware: check who installed it.')
+    return 'must-use-plugin-entry', 'medium', ('PHP file that WordPress loads on every request, without showing it among ordinary plugins. '
+        'Often a legitimate hosting integration, and also a common hiding place. Check that you or your host installed it.')
+
 def parse_crontab(text):
     jobs, malformed, environment = [], [], 0
     for number, line in enumerate(text.splitlines(), 1):
@@ -87,22 +122,29 @@ def inspect(root, hashes, include_cron=False):
         path = root / name
         if not safe_path(path) or name not in hashes:
             skipped.append({'path': name, 'reason': 'Symlink or not hashed by bounded file scan'})
+            if kind == 'must-use-plugin-entry':
+                try:
+                    large = os.lstat(path).st_size >= LARGE_MU_PLUGIN
+                except OSError:
+                    large = False
+                findings.append({'source': 'file', 'location': name, 'rule': kind, 'severity': 'high' if large else 'medium', 'line': None, 'content_complete': False,
+                                 'reason': 'Must-use plugin file that could not be fully inspected: it is a symlink, unreadable, or over the scan size limit. WordPress may load it on every request, so check it by hand.'})
             continue
         try:
             flags = os.O_RDONLY | getattr(os, 'O_NOFOLLOW', 0) | getattr(os, 'O_NONBLOCK', 0) | getattr(os, 'O_BINARY', 0)
             with os.fdopen(os.open(path, flags), 'rb') as stream:
                 if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
                     raise ValueError('Not a regular file')
-                data = stream.read(1048577)
-            if len(data) > 1048576 or hashlib.md5(data).hexdigest() != hashes[name]:
-                skipped.append({'path': name, 'reason': 'Over 1 MiB or changed since file scan'})
+                data = stream.read(READ_LIMIT + 1)
+            if len(data) > READ_LIMIT or hashlib.md5(data).hexdigest() != hashes[name]:
+                skipped.append({'path': name, 'reason': 'Over 50 MiB or changed since file scan'})
                 continue
             digest = hashlib.sha256(data).hexdigest()
             items.append({'path': name, 'kind': kind, 'sha256': digest})
             if kind != 'configuration-file':
-                reason = ('Top-level PHP file in the default must-use plugin directory; often a legitimate hosting integration.'
-                          if kind == 'must-use-plugin-entry' else 'WordPress drop-in filename present; loading depends on configuration and conditions. Often legitimate caching or hosting code.')
-                findings.append({'source': 'file', 'location': name, 'rule': kind, 'severity': 'review', 'line': None,
+                rule, severity, reason = (mu_plugin_finding(name, data) if kind == 'must-use-plugin-entry' else
+                    (kind, 'review', 'WordPress drop-in filename present; loading depends on configuration and conditions. Often legitimate caching or hosting code.'))
+                findings.append({'source': 'file', 'location': name, 'rule': rule, 'severity': severity, 'line': None,
                                  'sha256': digest, 'content_complete': True, 'reason': reason})
             else:
                 for number, line in enumerate(data.decode('utf-8', errors='replace').splitlines(), 1):

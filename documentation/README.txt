@@ -1,4 +1,4 @@
-WORDPRESS SENTINEL 0.26.0
+WORDPRESS SENTINEL 0.26.14
 
 BACK UP YOUR SITE FIRST, IF AT ALL POSSIBLE. Keep the backup away from the website.
 
@@ -35,6 +35,33 @@ WHERE TO START
   DATABASE-INVENTORY.txt  Offline check of database backups.
   DATABASE-VERIFY.txt     Check a recorded database operation against live data.
   PACKAGE-CHECK.txt       Confirm an upload matches the release.
+
+WHAT IS NEW IN 0.26.14
+
+- Choose Baseline in the desktop app to compare two saved scans offline.
+  See APP.txt for details. The original evidence stays unchanged.
+
+WHAT IS NEW IN 0.26.13
+
+- Compare backup scans with --baseline. The report now includes other file types
+  alongside PHP and configuration files. See RULES.txt for a two-scan example.
+- New or changed must-use plugins get high priority even when emptied. A short
+  PHP comment no longer hides code between two comments.
+- Partial backups no longer use a parent folder's wp-config.php. File scans
+  reuse metadata and compute each file's SHA-256 at most once in the file pass.
+
+WHAT IS NEW IN 0.26.12
+
+- Fewer false alarms in common PHP libraries, including Brick\Math, Symfony, Laravel
+  and Doctrine. The patterns are narrower; no library is trusted by name.
+- PHP files in mu-plugins now rank medium, or high when they are unusually large or look
+  packed. Empty PHP files there are flagged. See PERSISTENCE.txt.
+- --baseline compares a scan with an earlier scan of a clean copy, sets aside findings
+  already there, and lists all new or changed PHP. See RULES.txt.
+- An unpacked backup with only wp-content can be scanned.
+- Pattern matching is faster.
+- A PHP file with code after a one-line comment and closing tag is no longer mistaken
+  for an empty placeholder.
 
 WHAT IS NEW IN 0.26.0
 

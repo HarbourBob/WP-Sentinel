@@ -930,6 +930,67 @@ def apply_reviews(report, records):
             finding['review_changed'] = True
     return report
 
+def compare_saved(args):
+    """Compare local reports without contacting the site or writing into either run."""
+    scanner = load_module('sentinel')
+    before, after, output = (path.resolve() for path in (args.baseline, args.current, args.output))
+    if before == after:
+        raise ValueError('Choose two different scans.')
+    if any(folder == output or folder in output.parents for folder in (before, after)):
+        raise ValueError('Save comparisons outside both scan folders.')
+
+    def read(folder):
+        sealed = (folder / 'EVIDENCE.json').exists() or RUN_FOLDER.fullmatch(folder.name)
+        if sealed:
+            record = json.loads((folder / 'EVIDENCE.json').read_bytes())
+            files = record['files']
+            if not {'report.json', 'file-inventory.json'} <= files.keys() or any(
+                    Path(name).name != name or name in ('', '.', '..') for name in files):
+                raise ValueError('The evidence seal does not cover both report and inventory.')
+            sealed_run(folder)
+        scan = scanner.load_baseline(folder, None)
+        if scan['inventory'] is None:
+            raise ValueError('Both scans need a file inventory. Select a complete scan folder: ' + str(folder))
+        if scan['report']['checks'].get('baseline'):
+            raise ValueError('Use the original scans, before baseline comparison.')
+        return scan, (record['host'], record['root']) if sealed else None
+
+    try:
+        base, first_site = read(before)
+        current, second_site = read(after)
+        if first_site != second_site:
+            raise ValueError('Choose two sealed scans of the same site, or two standalone backup reports.')
+        if first_site and before.name[:16] > after.name[:16]:
+            raise ValueError('Choose the earlier scan as the trusted baseline.')
+        report, inventory = current['report'], current['inventory']
+        warnings = []
+        if not first_site:
+            warnings.append('Standalone reports have no Windows evidence seal. Check that both copies belong to the same site.')
+        if base['report']['rules_version'] != report['rules_version']:
+            warnings.append('These scans used different rules. A new finding can be caused by a rule change.')
+        if not all(s['inventory'].get('traversal_complete') and not any(s['inventory'].get('skipped_counts', {}).values())
+                   for s in (base, current)):
+            warnings.append('Some paths were skipped. Check coverage in both original reports.')
+        findings = report['findings']
+        if first_site:
+            apply_reviews(report, review_records_for(report, after.parent))
+        output.mkdir(mode=0o700, parents=True)
+        result = scanner.apply_baseline(findings, base, inventory, output)
+        if result['unknown_total']:
+            warnings.append(f"{result['unknown_total']} files could not be compared against the earlier inventory.")
+        result.update(desktop=str(after), warnings=warnings)
+        report['checks']['baseline'] = result
+        findings.sort(key=lambda f: scanner.SEVERITIES.index(f['severity']))
+        report['priority_counts'] = {level: sum(f['severity'] == level for f in findings) for level in scanner.SEVERITIES}
+        html = scanner.render_report(report, after / 'report.json', None, show_commands=False)
+        scanner.write_atomic(output / 'comparison.html', html)
+    except (KeyError, TypeError, AttributeError, IndexError) as error:
+        raise ValueError('Invalid scan data. Choose the original complete report folders.') from error
+    print(f"Compared locally. {result['known_findings']} repeated findings moved to Info. "
+          f"{result['changed_code_total'] + result['changed_other_total']} new or changed files.")
+    print('Comparison saved in ' + str(output))
+    return 0
+
 def render_view(run_dir):
     """The report page for one run, built here from its sealed report.json with your reviews applied. It is kept
     in a views folder, outside the run, so the sealed evidence never changes. Falls back to the host's own page."""
@@ -1562,6 +1623,9 @@ def verify(args):
 def parser():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter, allow_abbrev=False)
     sub = p.add_subparsers(dest='action', required=True)
+    compare = sub.add_parser('compare-saved', help='Compare two local scan folders offline')
+    for option in ('baseline', 'current', 'output'):
+        compare.add_argument('--' + option, required=True, type=Path)
     def connection(c):
         c.add_argument('--host', required=True, help='SSH target, such as user@example.com')
         c.add_argument('--port', type=int)
@@ -1689,7 +1753,7 @@ def main(argv=None):
     if getattr(args, 'start', False) is None:
         args.start = ['~']
     try:
-        return {'scan': scan, 'discover': discover, 'scan-all': scan_all, 'verify': verify, 'prune': prune, 'checklist': make_checklist, 'alert-test': alert_test,
+        return {'scan': scan, 'compare-saved': compare_saved, 'discover': discover, 'scan-all': scan_all, 'verify': verify, 'prune': prune, 'checklist': make_checklist, 'alert-test': alert_test,
                 'review': record_review, 'report': open_report, 'quarantine-plan': lambda a: make_list(a, 'quarantine'), 'replace-plan': lambda a: make_list(a, 'replace'), 'db-plan': lambda a: make_list(a, 'dbfix'),
                 **{name: lambda a, name=name: batch_step(a, name) for name in STEPS}}[args.action](args)
     except (OSError, ValueError, RuntimeError, subprocess.TimeoutExpired) as error:

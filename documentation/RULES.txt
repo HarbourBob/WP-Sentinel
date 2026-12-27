@@ -1,4 +1,4 @@
-WORDPRESS SENTINEL 0.26.14 — RULES AND HOW TO READ FINDINGS
+WORDPRESS SENTINEL 0.26.15 — RULES AND HOW TO READ FINDINGS
 
 PRIORITIES
 
@@ -42,7 +42,10 @@ switches for both. With --baseline:
     Other additions and changes appear below, including images, scripts and logs.
     This needs --file-inventory on the clean scan. Keep that inventory and its
     report together. A missing or inconsistent inventory can stop the comparison.
-  - The page shows up to 500 code/configuration paths and 100 other paths.
+  - The page shows up to 2,000 code/configuration paths and 2,000 other paths.
+    In each list, five or more paths without active findings under the same
+    plugin or theme are grouped together. Click a folder to expand it. This
+    does not verify the update or rule out tampering. Flagged files stay visible.
     When there are changes, baseline-changes.json beside the report contains
     the full lists with sizes and SHA-256 hashes. Only files hashed in the
     current scan can appear. Paths outside the earlier scan's coverage are
@@ -63,6 +66,9 @@ UNPACKED BACKUPS
 listed as not covered, and the scan ends with exit code 3. Name the folder above
 wp-content, not wp-content itself. A partial backup scan ignores wp-config.php
 in the parent folder. Exit code 3 also covers other gaps, so read the limitations.
+sentinelctl init also accepts this layout. Create a separate profile per copy,
+use scan --persistence --file-inventory and omit --core. Keep the private folder
+and profile outside the backup. Cleanup still requires a full installation.
 
 WHAT IS CHECKED
 

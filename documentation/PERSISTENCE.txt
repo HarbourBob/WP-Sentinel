@@ -18,6 +18,11 @@ not a full PHP/Apache configuration parser or effective-runtime inspection.
 
 PRIORITIES FOR MUST-USE PLUGINS
 
+The ordinary file scan also flags zero-byte PHP files in nested mu-plugins
+folders. They start at medium and rise to high when new or changed against
+a baseline. Unlike top-level PHP entries, these are not loaded automatically.
+Check whether the host emptied a file, or whether it was always a placeholder.
+
 WordPress runs every PHP file directly inside mu-plugins on every request, and does
 not show them among ordinary plugins. Since 0.26.12 they are ranked like this:
 

@@ -1,4 +1,4 @@
-WORDPRESS SENTINEL 0.26.14
+WORDPRESS SENTINEL 0.26.15
 
 BACK UP YOUR SITE FIRST, IF AT ALL POSSIBLE. Keep the backup away from the website.
 
@@ -35,6 +35,17 @@ WHERE TO START
   DATABASE-INVENTORY.txt  Offline check of database backups.
   DATABASE-VERIFY.txt     Check a recorded database operation against live data.
   PACKAGE-CHECK.txt       Confirm an upload matches the release.
+
+WHAT IS NEW IN 0.26.15
+
+- sentinelctl init and scan accept a backup containing only wp-content.
+  Use sentinelctl.py --version to check which release is running.
+- Empty PHP files under nested mu-plugins folders get a finding, including
+  in desktop comparisons of saved inventories.
+- Bulk plugin and theme changes are grouped in comparison reports. Click a
+  folder to expand it. See RULES.txt for the limits and complete JSON export.
+- New rules check for decoded or request-derived values used as function
+  names. Boolean checks in library code have narrower matching.
 
 WHAT IS NEW IN 0.26.14
 

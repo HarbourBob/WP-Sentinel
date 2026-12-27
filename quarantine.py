@@ -25,9 +25,11 @@ def no_links(path):
             raise ValueError('Symlink paths are not supported.')
     return path
 
-def setup(root, store):
+def setup(root, store, *, allow_backup=False):
     root, store = no_links(root), no_links(store)
-    if not root.is_dir() or not (root / 'wp-includes').is_dir():
+    content = root / 'wp-content'
+    backup = allow_backup and not content.is_symlink() and content.is_dir()
+    if not root.is_dir() or not ((root / 'wp-includes').is_dir() or backup):
         raise ValueError('Root must identify a WordPress installation.')
     if store == root or root in store.parents or store in root.parents:
         raise ValueError('Store must be separate from and outside the website root.')

@@ -3,6 +3,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import subprocess
 from pathlib import Path
 import sys
 import tempfile
@@ -42,6 +43,11 @@ class RuleTests(unittest.TestCase):
     def test_library_code_is_quiet(self):
         samples = {
             'brick/math': '$bin = \\hex2bin($hex);\n' + AS + '($bin !== false);',
+            'qualified constant': r'$bin = \hex2bin($hex); ' + AS + r'($bin !== \false);',
+            'commented check': r'$bin = \hex2bin($hex); ' + AS + r'($bin /* bytes */ !== false);',
+            'different variables': r'$bin = \hex2bin($hex); ' + AS + '($BIN);',
+            'unused decoded name': r'$name = \hex2bin($hex); $other();',
+            'reassigned': r'$name = \hex2bin($hex); $name = "trim"; $name();',
             'symfony/error-handler': "?><?= $this->include('assets/images/icon-minus-square.svg'); ?>",
             'illuminate/filesystem': 'file_put_contents($path, str_replace($search, $replace, file_get_contents($path)));',
             'illuminate AliasLoader': "file_put_contents($path, $this->formatFacadeStub($alias, file_get_contents(__DIR__.'/stubs/facade.stub')));",
@@ -55,6 +61,9 @@ class RuleTests(unittest.TestCase):
     def test_malicious_variants_still_match(self):
         samples = [
             ('decoded-variable-execution', '$b = hex2bin($h);\n' + AS + '($b);'),
+            ('decoded-callable-name', r'$name = \hex2bin($text); $name();'),
+            ('request-callable-name', '$fn = $_POST["key"]; $fn();'),
+            ('decoded-variable-execution', r'$bin = \hex2bin($hex); ' + AS + r'($bin !== \false); ' + EV + '($bin);'),
             ('decoded-variable-execution', '$b = hex2bin($h);\n' + EV + '($b);'),
             ('decoded-variable-execution', '$b = base64_decode($h);\n' + AS + "($b !== '' ? $b : '');"),
             ('decoded-variable-execution', '$b = base64_decode($h);\n' + AS + '($b !== false);\n' + AS + '($b);'),
@@ -128,6 +137,65 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(found, {'index.php': (entry, 'info'), 'host.php': (entry, 'medium'), 'emptied.php': ('empty-mu-plugin', 'medium'),
                                  'big.php': (entry, 'high'), 'padded.php': (entry, 'high'), 'packed.php': (entry, 'high'),
                                  'huge.php': (entry, 'high')})  # over the scan size limit: padding must not lower its priority
+
+    def test_backup_profile(self):
+        root = self.site('backup', {self.MU + 'helper/empty.php': ''}, core=False)
+        private = self.work / 'private'
+        private.mkdir(mode=0o700)
+        def cli(*args):
+            return subprocess.run([sys.executable, '-I', '-B', '-S', str(ROOT / 'sentinelctl.py'),
+                                   '--profile', str(private / 'profile.json'), *args], capture_output=True, text=True)
+        self.assertIn(sentinel.VERSION, cli('--help').stdout)
+        self.assertIn(sentinel.VERSION, cli('--version').stdout)
+        result = cli('init', '--root', str(root), '--private-dir', str(private))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(cli('scan', '--core').returncode, 2)
+        result = cli('scan', '--persistence', '--file-inventory')
+        self.assertEqual(result.returncode, 3, result.stderr)
+        findings = json.loads(next(private.glob('report-*/report.json')).read_bytes())['findings']
+        self.assertEqual([(f['rule'], f['severity']) for f in findings], [('empty-mu-plugin', 'medium')])
+        with self.assertRaises(ValueError):
+            load('quarantine').setup(root, private)
+
+    def test_bulk_changes_keep_findings_visible(self):
+        root = self.site('before', {self.MU + 'loader.php': '<?php host();'})
+        self.scan(root, 'clean', '--file-inventory')
+        files = {'wp-content/plugins/shop/src/file%d.php' % i: '<?php' for i in range(974)}
+        files['wp-content/plugins/shop/src/.flag.php'] = '<?php'
+        files[self.MU + 'sub/deeper/empty.PHP'] = ''
+        after = self.site('after', files)
+        _, report = self.scan(after, 'suspect', '--baseline', str(self.work / 'clean'), '--persistence')
+        changes = report['checks']['baseline']
+        self.assertEqual(changes['changed_code_total'], 976)
+        self.assertEqual(changes['changed_code'][0]['path'], self.MU + 'sub/deeper/empty.PHP')
+        self.assertEqual([(f['severity'], f['since_baseline']) for f in report['findings']
+                          if f['rule'] == 'empty-mu-plugin'], [('high', 'new')])
+        page = (self.work / 'suspect/report.html').read_text('utf-8').split("id='baseline'")[1]
+        summary = '<summary>wp-content/plugins/shop (974 new, 0 changed)</summary>'
+        self.assertLess(page.index('.flag.php'), page.index(summary))
+        self.assertLess(page.index('empty.PHP'), page.index(summary))
+        self.assertIn('file973.php', page.split(summary)[1].split('</details>')[0])
+        self.assertEqual(len(json.loads((self.work / 'suspect/baseline-changes.json').read_bytes())['code']), 976)
+
+    def test_older_saved_inventory_with_empty_nested_php(self):
+        path = self.MU + 'folder/empty.php'
+        root = self.site('site', {self.MU + 'host.php': '<?php host();'})
+        self.scan(root, 'base', '--file-inventory')
+        self.site('site', {path: '', self.MU + 'folder/empty.txt': ''})
+        self.scan(root, 'later', '--file-inventory')
+        report_path = self.work / 'later/report.json'
+        report = json.loads(report_path.read_bytes())
+        report['findings'] = []
+        report_path.write_text(json.dumps(report))
+        remote = load('sentinel-remote')
+        with contextlib.redirect_stdout(io.StringIO()):
+            result = remote.main(['compare-saved', '--baseline', str(self.work / 'base'), '--current',
+                                  str(self.work / 'later'), '--output', str(self.work / 'view')])
+        self.assertEqual(result, 0)
+        page = (self.work / 'view/comparison.html').read_text('utf-8')
+        self.assertIn('empty-mu-plugin', page)
+        self.assertIn('New since the baseline scan. Zero-byte PHP', page)
+        self.assertEqual(json.loads(report_path.read_bytes())['findings'], [])
 
     def test_baseline(self):
         library = '<?php\n' + EV + "($match[1] . ';');\n"

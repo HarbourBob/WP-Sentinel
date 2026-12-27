@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""WordPress Sentinel 0.26.0: one entry point, explicit operations."""
+"""WordPress Sentinel command line."""
 import argparse
 import datetime
 import importlib.util
@@ -27,7 +27,7 @@ def validate(profile, filename):
         raise ValueError('Profile values must be strings.')
     if not Path(profile['root']).is_absolute() or not Path(profile['private_dir']).is_absolute():
         raise ValueError('Profile paths must be absolute.')
-    root, private = q.setup(Path(profile['root']), Path(profile['private_dir']))
+    root, private = q.setup(Path(profile['root']), Path(profile['private_dir']), allow_backup=True)
     filename = q.no_links(filename)
     if root == filename or root in filename.parents:
         raise ValueError('Keep profiles outside the website root.')
@@ -70,11 +70,13 @@ def read_profile(filename):
     return profile
 
 def parser():
-    p = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    version = re.search(r"^VERSION = '([^']+)'", (HERE / 'sentinel.py').read_text('utf-8'), re.M)[1]
+    p = argparse.ArgumentParser(description=f'WordPress Sentinel {version}: one entry point, explicit operations.', allow_abbrev=False)
+    p.add_argument('--version', action='version', version='WP Sentinel ' + version)
     p.add_argument('--profile', required=True, type=Path)
     sub = p.add_subparsers(dest='command', required=True)
     c = sub.add_parser('init', allow_abbrev=False)
-    c.add_argument('--root', required=True, type=Path)
+    c.add_argument('--root', required=True, type=Path, help='WordPress root or unpacked backup folder containing wp-content')
     c.add_argument('--private-dir', required=True, type=Path)
     c.add_argument('--core-version', default='')
     c.add_argument('--locale', default='en_US')
@@ -191,11 +193,15 @@ def command(args, profile):
     common = ['--root', str(root)]
     stamp = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%d-%H%M%S') + '-' + uuid.uuid4().hex[:8]
     name = args.command
+    if not (root / 'wp-includes').is_dir() and name not in ('scan', 'changes', 'file-changes', 'timeline', 'vulns', 'checklist'):
+        raise ValueError('This operation needs a full WordPress installation. Use scan for a wp-content backup.')
     if name == 'scan':
         tail = common + ['--output', str(private / ('report-' + stamp)), '--max-file-mb', str(args.max_file_mb)]
         if args.file_inventory:
             tail += ['--file-inventory']
         if args.core:
+            if not (root / 'wp-includes').is_dir():
+                raise ValueError('Cannot check core in a backup without wp-includes. Omit --core.')
             if not profile['core_version']:
                 raise ValueError('Profile has no core version. Create a new profile with a reviewed version, or --core-version auto.')
             tail += ['--core-version', profile['core_version'], '--locale', profile['locale']]

@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 import urllib.error
 
-VERSION = '0.26.14'
+VERSION = '0.26.15'
 
 def progress(stage, done=0, total=0):
     print(f'WPS-PROGRESS {stage} {done} {total}', flush=True)
@@ -158,6 +158,11 @@ def detect(text, kinds=('php', 'js', 'htaccess'), location=''):
             findings.append(dict(rule=rule['id'], severity=rule['severity'], reason=rule['reason'], line=text.count('\n', 0, matches[0].start()) + 1))
     return findings
 
+def nested_empty_mu(path, suffix):
+    if path.rpartition('/')[0].startswith('wp-content/mu-plugins/') and suffix in PHP_SUFFIXES:
+        return dict(rule='empty-mu-plugin', severity='medium', line=None,
+                    reason='Zero-byte PHP file in a must-use plugin subfolder. Nested files are not loaded automatically. Check whether a host scanner emptied it and compare with a trusted copy.')
+
 def path_findings(rel, name, suffix, data):
     """Checks that need only a file's location. These do not depend on its contents matching a rule."""
     results = []
@@ -167,6 +172,10 @@ def path_findings(rel, name, suffix, data):
     if '/' not in rel and suffix in PHP_SUFFIXES and name not in ROOT_PHP_FILES:
         add('unexpected-root-php', 'medium', 'PHP file in the site root that is not part of WordPress. A common place for backdoors; some hosts and tools add legitimate ones.')
     parent, _, _ = rel.rpartition('/')
+    if data == b'':
+        empty = nested_empty_mu(rel, suffix)
+        if empty:
+            results.append(empty)
     if parent == 'wp-content' and suffix in PHP_SUFFIXES and name not in WP_CONTENT_PHP_FILES:
         add('unexpected-wp-content-php', 'review', 'PHP file directly in wp-content that is not a known WordPress drop-in.')
     if re.search(r'\.(?:php\d?|phtml|phar|pht)\.[a-z0-9]+$', name, re.I) and suffix not in {'.pubkey', '.asc', '.sig', '.sha256', '.md5'}:
@@ -627,6 +636,15 @@ def apply_baseline(findings, baseline, inventory, output=None):
     A finding is only set aside when path, rule and SHA-256 all match, and the earlier scan ranked it at least as high.
     """
     known = 0
+    # Older desktop scans recorded the length and digest but no finding for these files.
+    empty_digest = hashlib.sha256(b'').hexdigest()
+    recorded = {f['location'] for f in findings if f.get('rule') == 'empty-mu-plugin'}
+    for path, entry in inventory.get('entries', {}).items():
+        if (entry.get('status') == 'hashed' and entry.get('bytes') == 0 and
+                entry.get('sha256') == empty_digest and path not in recorded):
+            empty = nested_empty_mu(path, Path(path).suffix.lower())
+            if empty:
+                findings.append(dict(empty, source='file', location=path, sha256=empty_digest, content_complete=True))
     for finding in findings:
         digest, severity = finding.get('sha256'), finding.get('severity')
         if not digest or severity not in SEVERITIES or finding.get('content_complete') is False or finding.get('source') != 'file':
@@ -658,14 +676,20 @@ def apply_baseline(findings, baseline, inventory, output=None):
         name = path.rpartition('/')[2]
         group = code if Path(name).suffix.lower() in PHP_SUFFIXES or name in {'.htaccess', '.user.ini', 'php.ini'} else other
         group.append(dict(path=path, state=state, bytes=entry['bytes'], sha256=entry['sha256']))
-    code.sort(key=lambda item: (not item['path'].startswith('wp-content/mu-plugins/'), item['state'] != 'new', item['path']))
-    other.sort(key=lambda item: (item['state'] != 'new', item['path']))
+    flagged = {f.get('location') for f in findings if f.get('source') == 'file' and f.get('severity') != 'info'}
+    def priority(item):
+        path = item['path']
+        rank = (0 if path.startswith('wp-content/mu-plugins/') else 1 if path in flagged
+                else 3 if path.startswith(('wp-content/plugins/', 'wp-content/themes/')) else 2)
+        return rank, item['state'] != 'new', path
+    code.sort(key=priority)
+    other.sort(key=priority)
     if output is not None and (code or other):
         write_atomic(output / 'baseline-changes.json', json.dumps(dict(code=code, other=other), indent=2))
     return dict(status='compared', baseline=baseline['folder'], created_utc=baseline['report'].get('created_utc'),
-                unknown_total=unknown, changed_other_total=len(other), changed_other=other[:100],
+                unknown_total=unknown, changed_other_total=len(other), changed_other=other[:2000],
                 rules_version=baseline['report']['rules_version'], known_findings=known, inventory_compared=baseline['inventory'] is not None,
-                changed_code_total=len(code), changed_code=code[:500])
+                changed_code_total=len(code), changed_code=code[:2000])
 
 def check_core(root, hashes, version, locale, verified=None, report=None):
     verified = set() if verified is None else verified
@@ -1283,6 +1307,32 @@ def finding_commands(finding, index, report_path, profile):
         commands['quarantine'] = base + f" file-quarantine --file {shlex.quote(finding['location'])} --sha256 {digest}"
     return commands
 
+def render_changed_paths(rows, flagged):
+    """Collapse bulk component changes only. Never fold away a flagged path."""
+    groups = {}
+    def component(path):
+        parts = path.split('/', 3)
+        if len(parts) == 4 and parts[0] == 'wp-content' and parts[1] in ('plugins', 'themes') and path not in flagged:
+            return '/'.join(parts[:3])
+        return None
+    for item in rows:
+        name = component(item['path'])
+        if name:
+            groups.setdefault(name, []).append(item)
+    large = {name: items for name, items in groups.items() if len(items) >= 5}
+    def listing(items):
+        return '<ul>' + ''.join(
+            f"<li>{html.escape(item['state'].capitalize())}: <code>{html.escape(item['path'])}</code> ({html.escape(str(item['bytes']))} bytes)</li>"
+            for item in items) + '</ul>'
+    result = [listing(item for item in rows if component(item['path']) not in large)]
+    if large:
+        result.append('<p>Grouped by folder for readability. These changes have not been cleared as safe. Expand a folder to inspect its files.</p>')
+    for name, items in sorted(large.items()):
+        added = sum(item['state'] == 'new' for item in items)
+        result.append(f'<details><summary>{html.escape(name)} ({added} new, {len(items)-added} changed)</summary>'
+                      + listing(items) + '</details>')
+    return ''.join(result)
+
 def render_report(report, report_path, profile, show_commands=True):
     """Build the HTML report: self-contained, with every imported value escaped.
     A finding may carry 'review' (reviewed as harmless for its exact content) or 'review_changed' (changed since);
@@ -1369,15 +1419,15 @@ def render_report(report, report_path, profile, show_commands=True):
     if isinstance(compared, dict) and compared.get('status') == 'compared':
         page.append(f"</section><section id='baseline'><h2>Compared with the baseline</h2><p>Identical findings moved to Info: {escape(compared['known_findings'])}.</p>")
         if compared['inventory_compared']:
+            flagged = {f.get('location') for f in report['findings'] if f.get('source') == 'file' and f.get('severity') != 'info'}
             page.append(f"<p>New or changed PHP and server configuration files: {escape(compared['changed_code_total'])}. This includes files with no rule match. Updates can also cause changes.</p>")
             if compared['changed_code']:
-                page.append('<ul>' + ''.join(f"<li>{escape(item['state'].capitalize())}: <code>{escape(item['path'])}</code> ({escape(item['bytes'])} bytes)</li>" for item in compared['changed_code']) + '</ul>')
+                page.append(render_changed_paths(compared['changed_code'], flagged))
             if compared.get('changed_other'):
-                page.append(f"<details open><summary>Other new or changed files ({escape(compared['changed_other_total'])})</summary><ul>")
-                page.extend(f"<li>{escape(item['state'].capitalize())}: <code>{escape(item['path'])}</code> ({escape(item['bytes'])} bytes)</li>" for item in compared['changed_other'])
-                page.append('</ul></details>')
+                page.append(f"<details open><summary>Other new or changed files ({escape(compared['changed_other_total'])})</summary>")
+                page.append(render_changed_paths(compared['changed_other'], flagged) + '</details>')
             if 'changed_other_total' in compared and (compared['changed_code_total'] or compared['changed_other_total']):
-                page.append('<p>Showing up to 500 PHP or configuration files and 100 other files. See <code>baseline-changes.json</code> in the scan output for all additions and changes with comparable hashes. Deleted files are outside this comparison.</p>')
+                page.append(f"<p>Showing {len(compared['changed_code'])} PHP or configuration files and {len(compared.get('changed_other', []))} other files. See <code>baseline-changes.json</code> in the scan output for all additions and changes with comparable hashes. Deleted files are outside this comparison.</p>")
         else:
             page.append('<p>The baseline has no file inventory, so new and changed files could not be listed.</p>')
     page.append('</section><section><h2>Coverage and limitations</h2><p>Read this before relying on the results: anything listed here was not fully checked.</p><ul>')

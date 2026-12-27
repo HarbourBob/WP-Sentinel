@@ -1,4 +1,4 @@
-# WP Sentinel 0.26.14: Feature List
+# WP Sentinel 0.26.15: Feature List
 
 Both desktop editions support named settings in **Configuration**, daily scans
 with optional email or webhook alerts in **Schedule**, and editable review lists

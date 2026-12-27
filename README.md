@@ -6,7 +6,7 @@ WP Sentinel scans a WordPress site and its database over SSH for signs of compro
 helps you deal with what it finds. It produces a report you can read in a browser, and it
 can move reviewed files into a private quarantine or swap them for verified clean copies.
 
-Current release: **0.26.14**
+Current release: **0.26.15**
 
 For two unpacked backups, scan the trusted copy with `--persistence --file-inventory`
 and add `--baseline` followed by its report folder when scanning the second copy.

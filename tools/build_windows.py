@@ -129,7 +129,7 @@ def payload(temp):
 
 
 def portable(temp):
-    guide = ROOT / 'dist' / 'Is-My-Website-Hacked-Windows-Portable-0.26.15.pdf'
+    guide = ROOT / 'dist' / 'Is-My-Website-Hacked-Windows-Portable-0.26.16.pdf'
     guide_name = 'Windows User Guide.pdf'
     if not guide.is_file():
         raise FileNotFoundError(f'Missing Windows User Guide: {guide}')

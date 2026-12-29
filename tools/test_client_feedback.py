@@ -138,6 +138,48 @@ class ScanTests(unittest.TestCase):
                                  'big.php': (entry, 'high'), 'padded.php': (entry, 'high'), 'packed.php': (entry, 'high'),
                                  'huge.php': (entry, 'high')})  # over the scan size limit: padding must not lower its priority
 
+    def test_host_rule_data(self):
+        path = 'wp-content/imunify-security/rules.php'
+        example = EV + '($template); wp_insert_user("administrator");'
+        cases = [
+            ('<?php exit; ?>\n' + example, True),
+            ('<?php __halt_compiler();\n' + example, True),
+            ('<?php ' + example, False),
+            ('<?php exit; ?>\n<?php ' + example, False),
+            ('<?php /* exit; */ ' + example, False),
+        ]
+        for i, (text, data_only) in enumerate(cases):
+            with self.subTest(i=i):
+                root = self.site('host', {path: text})
+                _, report = self.scan(root, 'run'+str(i))
+                result = {f['rule']: f['severity'] for f in report['findings']}
+                self.assertEqual(result, {'eval-of-variable': 'info' if data_only else 'medium',
+                                          'admin-account-creation': 'info' if data_only else 'review'})
+        strong = dict(rule='request-execution', severity='high', reason='check')
+        sentinel.annotate_rule_data([strong], b'<?php exit; ?>')
+        self.assertEqual(strong['severity'], 'high')
+
+    def test_watch_and_sizes(self):
+        path = self.MU + 'plugin.php'
+        other = 'wp-content/plugins/x/.hidden.php'
+        root = self.site('backup', {path: 'a' * 246499})
+        self.scan(root, 'before', '--file-inventory', '--watch-file', path)
+        self.site('backup', {path: 'b' * 247147, other: '<?php'})
+        args = ('--watch-file', path, '--watch-file', path, '--watch-file', 'missing.php',
+                '--file-inventory', '--persistence', '--baseline')
+        _, report = self.scan(root, 'second', *args, str(self.work / 'before'))
+        self.assertIn('changed', report['checks']['watched_files'][path])
+        self.assertEqual(report['checks']['watched_files']['missing.php'], 'Not observed')
+        self.assertEqual([f['severity'] for f in report['findings'] if f['rule']=='hidden-php-file'], ['high'])
+        page = (self.work / 'second/report.html').read_text('utf-8')
+        self.assertIn('246,499 → 247,147 bytes (+648)', page)
+        self.assertIn('247,147 bytes, 241.35 KiB', page)
+        _, report = self.scan(root, 'again', *args, str(self.work / 'second'))
+        self.assertEqual([f['severity'] for f in report['findings'] if f['source']=='watch'], ['high'])
+        self.assertIn('same', report['checks']['watched_files'][path])
+        with self.assertRaises(SystemExit):
+            self.scan(root, 'invalid', '--watch-file', '../outside.php')
+
     def test_backup_profile(self):
         root = self.site('backup', {self.MU + 'helper/empty.php': ''}, core=False)
         private = self.work / 'private'
@@ -154,6 +196,20 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(result.returncode, 3, result.stderr)
         findings = json.loads(next(private.glob('report-*/report.json')).read_bytes())['findings']
         self.assertEqual([(f['rule'], f['severity']) for f in findings], [('empty-mu-plugin', 'medium')])
+        path = self.MU + 'private-filename.php'
+        data = b'<?php /* confidential-text */ add_action("private-tag", "example");'
+        (root / path).write_bytes(data)
+        summary = cli('file-summary', '--file', path)
+        self.assertEqual(summary.returncode, 0, summary.stderr)
+        self.assertEqual(json.loads(summary.stdout)['wp_hooks'], '1')
+        for secret in ('private-filename', 'confidential-text', 'private-tag', str(root), load('quarantine').sha(data)):
+            self.assertNotIn(secret, summary.stdout + summary.stderr)
+        bad = cli('file-summary', '--file', '../private-filename.php')
+        self.assertEqual(bad.returncode, 2)
+        self.assertNotIn('private-filename', bad.stderr)
+        result = cli('scan', '--watch-file', path, '--fail-on', 'high')
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertEqual((root / path).read_bytes(), data)
         with self.assertRaises(ValueError):
             load('quarantine').setup(root, private)
 

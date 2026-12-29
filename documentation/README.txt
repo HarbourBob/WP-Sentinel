@@ -1,4 +1,4 @@
-WORDPRESS SENTINEL 0.26.15
+WORDPRESS SENTINEL 0.26.16
 
 BACK UP YOUR SITE FIRST, IF AT ALL POSSIBLE. Keep the backup away from the website.
 
@@ -35,6 +35,16 @@ WHERE TO START
   DATABASE-INVENTORY.txt  Offline check of database backups.
   DATABASE-VERIFY.txt     Check a recorded database operation against live data.
   PACKAGE-CHECK.txt       Confirm an upload matches the release.
+
+WHAT IS NEW IN 0.26.16
+
+- Use scan --watch-file or file-summary to follow up on a host warning.
+  See RULES.txt. Neither command executes the selected PHP file.
+- New or changed hidden PHP files move to High against a trusted baseline.
+  Comparisons show old and new sizes when available. Large startup entries
+  now show exact byte counts and binary units (1 KiB = 1,024 bytes).
+- Two specific rules can move to Info in recognised Imunify data wrappers.
+  The rules file is still scanned on every run.
 
 WHAT IS NEW IN 0.26.15
 

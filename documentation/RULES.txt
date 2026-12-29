@@ -1,4 +1,4 @@
-WORDPRESS SENTINEL 0.26.15 — RULES AND HOW TO READ FINDINGS
+WORDPRESS SENTINEL 0.26.16 — RULES AND HOW TO READ FINDINGS
 
 PRIORITIES
 
@@ -69,6 +69,35 @@ in the parent folder. Exit code 3 also covers other gaps, so read the limitation
 sentinelctl init also accepts this layout. Create a separate profile per copy,
 use scan --persistence --file-inventory and omit --core. Keep the private folder
 and profile outside the backup. Cleanup still requires a full installation.
+
+FOLLOWING UP ON A HOST WARNING
+
+Use the actual relative path from your own records in place of the example.
+Run this against a copy with a profile pointing at the backup.
+
+  python3 -I -S sentinelctl.py --profile PROFILE scan --persistence --file-inventory --watch-file wp-content/mu-plugins/example.php
+
+Repeat --watch-file for each path on each scan. It is an exact, case-sensitive
+match with forward slashes. The Watched paths section shows what was observed.
+A present path creates a High alert even for an empty or unchanged file. This
+does not identify its contents or prove that malware returned. No automatic
+cleanup is performed. Check coverage before drawing conclusions from an
+absent path. With --baseline, changed files show both sizes when available.
+
+For local troubleshooting, you can also run:
+
+  python3 -I -S sentinelctl.py --profile PROFILE file-summary --file wp-content/mu-plugins/example.php
+
+This reads one regular file (up to 50 MiB, no links). Its JSON contains fixed
+categories and approximate counts, without names, paths, hashes or source
+text. It does not upload results. A match can be in a comment or in data.
+This is not a diagnosis. Follow your host's case instructions before sharing
+anything, including summary output.
+
+At wp-content/imunify-security/rules.php only, eval-of-variable and
+admin-account-creation can move to Info if the file begins with a recognised
+PHP compiler halt or an immediate exit followed by non-PHP data. Other
+layouts keep normal priorities. Confirm the file with the host before acting.
 
 WHAT IS CHECKED
 

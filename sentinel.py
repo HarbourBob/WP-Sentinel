@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 import urllib.error
 
-VERSION = '0.26.15'
+VERSION = '0.26.16'
 
 def progress(stage, done=0, total=0):
     print(f'WPS-PROGRESS {stage} {done} {total}', flush=True)
@@ -157,6 +157,26 @@ def detect(text, kinds=('php', 'js', 'htaccess'), location=''):
         if all(matches):
             findings.append(dict(rule=rule['id'], severity=rule['severity'], reason=rule['reason'], line=text.count('\n', 0, matches[0].start()) + 1))
     return findings
+
+def rule_data_layout(data):
+    """Recognise only narrow, data-only wrappers. No PHP is evaluated."""
+    prefix = data[:4096]
+    if re.match(rb'\s*<\?php\s+__halt_compiler\s*\(\s*\)\s*;', prefix, re.I):
+        return 'compiler-halt'
+    stub = re.match(rb'\s*<\?php\s+(?:exit|die)\s*(?:\(\s*\))?\s*;\s*\?>', prefix, re.I)
+    if stub and data.find(b'<?', stub.end()) < 0 and data.find(b'<%', stub.end()) < 0:
+        return 'exit-before-data'
+    return 'unconfirmed'
+
+def annotate_rule_data(matches, data):
+    layout = rule_data_layout(data)
+    for item in matches:
+        if (layout != 'unconfirmed' and item['rule'] in ('eval-of-variable', 'admin-account-creation')
+                and item['severity'] in ('medium', 'review')):
+            item.update(original_severity=item['severity'], severity='info', rule_data_layout=layout)
+            item['reason'] = 'Matched in data after a PHP stop marker in the Imunify rules file. Verify the file with your host. ' + item['reason']
+        else:
+            item['reason'] += ' Imunify may store detection patterns here. Check this file with the host before taking action.'
 
 def nested_empty_mu(path, suffix):
     if path.rpartition('/')[0].startswith('wp-content/mu-plugins/') and suffix in PHP_SUFFIXES:
@@ -463,6 +483,8 @@ def scan_files(root, max_bytes, max_files, inventory=None, separate_sites=(), co
                 # Most of a site is images and styles that no rule applies to, so leave those as bytes.
                 text = data.decode('utf-8', errors='replace') if kinds or name in {'.user.ini', 'php.ini'} else ''
                 matches = detect(text, kinds, rel) if kinds else []
+                if matches and rel == 'wp-content/imunify-security/rules.php':
+                    annotate_rule_data(matches, data)
                 if rel.startswith('wp-content/uploads/'):
                     marker = upload_marker_finding(data, path.suffix.lower(), matches)
                     if marker:
@@ -652,7 +674,7 @@ def apply_baseline(findings, baseline, inventory, output=None):
         state = baseline_state(baseline, finding['location'], digest)
         if state in ('new', 'changed'):
             finding.update(since_baseline=state, reason=f'{state.capitalize()} since the baseline scan. ' + finding.get('reason', ''))
-            if finding['rule'] in ('must-use-plugin-entry', 'empty-mu-plugin') and severity != 'high':
+            if finding['rule'] in ('must-use-plugin-entry', 'empty-mu-plugin', 'hidden-php-file') and severity != 'high':
                 finding.update(original_severity=severity, severity='high')
             continue
         if severity == 'info':
@@ -675,8 +697,13 @@ def apply_baseline(findings, baseline, inventory, output=None):
             continue
         name = path.rpartition('/')[2]
         group = code if Path(name).suffix.lower() in PHP_SUFFIXES or name in {'.htaccess', '.user.ini', 'php.ini'} else other
-        group.append(dict(path=path, state=state, bytes=entry['bytes'], sha256=entry['sha256']))
-    flagged = {f.get('location') for f in findings if f.get('source') == 'file' and f.get('severity') != 'info'}
+        item = dict(path=path, state=state, bytes=entry['bytes'], sha256=entry['sha256'])
+        if state == 'changed':
+            previous = baseline['inventory']['entries'][path].get('bytes')
+            if type(previous) is int and previous >= 0:
+                item['previous_bytes'] = previous
+        group.append(item)
+    flagged = {f.get('location') for f in findings if f.get('source') in ('file', 'watch') and f.get('severity') != 'info'}
     def priority(item):
         path = item['path']
         rank = (0 if path.startswith('wp-content/mu-plugins/') else 1 if path in flagged
@@ -1320,9 +1347,16 @@ def render_changed_paths(rows, flagged):
         if name:
             groups.setdefault(name, []).append(item)
     large = {name: items for name, items in groups.items() if len(items) >= 5}
+    def size(item):
+        previous, current = item.get('previous_bytes'), item['bytes']
+        if type(previous) is int and type(current) is int:
+            if previous == current:
+                return f'{current:,} bytes, same size but different content'
+            return f'{previous:,} → {current:,} bytes ({current - previous:+,})'
+        return f'{current:,} bytes' if type(current) is int else 'size unavailable'
     def listing(items):
         return '<ul>' + ''.join(
-            f"<li>{html.escape(item['state'].capitalize())}: <code>{html.escape(item['path'])}</code> ({html.escape(str(item['bytes']))} bytes)</li>"
+            f"<li>{html.escape(item['state'].capitalize())}: <code>{html.escape(item['path'])}</code> ({size(item)})</li>"
             for item in items) + '</ul>'
     result = [listing(item for item in rows if component(item['path']) not in large)]
     if large:
@@ -1380,6 +1414,12 @@ def render_report(report, report_path, profile, show_commands=True):
             page.extend('<p><strong>' + escape(note) + '</strong></p>' for note in compared.get('warnings', []))
         page.append('<p><a href="#baseline">Compared with the baseline</a> · Repeated findings moved to Info: '
                     + escape(compared['known_findings']) + '</p>')
+    watches = report.get('checks', {}).get('watched_files')
+    if watches:
+        page.append('<section><h2>Watched paths</h2><p>A path match does not establish file identity or infection.</p><ul>')
+        for path, status in watches.items():
+            page.append(f'<li><code>{escape(path)}</code> — {escape(status)}</li>')
+        page.append('</ul></section>')
     page.append('<section><h2>Findings</h2><div class="controls">')
     for level in levels:
         checked = '' if level in ('info', 'reviewed') else ' checked'
@@ -1419,7 +1459,7 @@ def render_report(report, report_path, profile, show_commands=True):
     if isinstance(compared, dict) and compared.get('status') == 'compared':
         page.append(f"</section><section id='baseline'><h2>Compared with the baseline</h2><p>Identical findings moved to Info: {escape(compared['known_findings'])}.</p>")
         if compared['inventory_compared']:
-            flagged = {f.get('location') for f in report['findings'] if f.get('source') == 'file' and f.get('severity') != 'info'}
+            flagged = {f.get('location') for f in report['findings'] if f.get('source') in ('file', 'watch') and f.get('severity') != 'info'}
             page.append(f"<p>New or changed PHP and server configuration files: {escape(compared['changed_code_total'])}. This includes files with no rule match. Updates can also cause changes.</p>")
             if compared['changed_code']:
                 page.append(render_changed_paths(compared['changed_code'], flagged))
@@ -1460,6 +1500,7 @@ def main():
     parser.add_argument('--output', required=True, type=Path, help='New report directory outside the website')
     parser.add_argument('--max-file-mb', type=int, default=2)
     parser.add_argument('--file-inventory', action='store_true', help='Save SHA-256 inventory from the same file reads')
+    parser.add_argument('--watch-file', action='append', default=[], help='Report this exact site-relative path at High if present, even when unchanged. Repeat for more paths.')
     parser.add_argument('--progress', action='store_true', help=argparse.SUPPRESS)
     parser.add_argument('--max-files', type=int, default=100000)
     parser.add_argument('--core-version', help="Opt in to official checksum download for this known version, or 'auto' to read it from wp-includes/version.php")
@@ -1481,6 +1522,9 @@ def main():
     parser.add_argument('--separate-site', action='append', default=[], help='Repeatable: folder relative to --root that is scanned as its own site, so is skipped here')
     parser.add_argument('--baseline', type=Path, help='Report folder from an earlier scan of a copy you trust. Findings already there for identical content drop to info; new and changed code is listed')
     args = parser.parse_args()
+    for path in args.watch_file:
+        if any(p in ('', '.', '..') for p in path.split('/')) or re.search(r'[\\:\x00-\x1f]', path):
+            parser.error('--watch-file needs a site-relative path with forward slashes.')
     if any(item.startswith('/') or '\\' in item or '..' in item.split('/') for item in args.separate_site):
         parser.error('--separate-site must be a plain path relative to --root.')
     root, output = args.root.resolve(), args.output.resolve()
@@ -1513,7 +1557,7 @@ def main():
     if content_only:
         print('No wp-includes here: scanning as a wp-content backup. WordPress core files are not covered.', flush=True)
     print('Scanning files with rule pack ' + pack['version'] + '. No website files will be modified.', flush=True)
-    file_inventory = {} if args.file_inventory or baseline else None
+    file_inventory = {} if args.file_inventory or baseline or args.watch_file else None
     file_coverage = {}
     empty_components = set()
     emit = progress if args.progress else None
@@ -1655,6 +1699,27 @@ def main():
                 finding['content_complete'] = True
         except OSError:
             pass
+    if args.watch_file:
+        watches = checks['watched_files'] = {}
+        for path in dict.fromkeys(args.watch_file):
+            entry = file_inventory['entries'].get(path)
+            if entry is None:
+                watches[path] = 'Not observed' if file_inventory['traversal_complete'] else 'Unknown (incomplete traversal)'
+                continue
+            state = entry['status']
+            if state == 'hashed':
+                size = entry['bytes']
+                detail = f'Present ({size:,} bytes)'
+                if baseline:
+                    change = baseline_state(baseline, path, entry['sha256'])
+                    if change:
+                        detail += ' — ' + change + ' relative to baseline'
+            else:
+                detail = 'Path present, file contents unverified (' + state + ')'
+            watches[path] = detail
+            # A watch is a user instruction, never a content verdict or a cleanup target.
+            findings.append(dict(source='watch', location=path, rule='watched-path-present',
+                                 severity='high', line=None, reason=detail + '. You asked to monitor this path. Confirm its origin with your host.'))
     if baseline:
         checks['baseline'] = apply_baseline(findings, baseline, file_inventory, output)
         if checks['baseline']['unknown_total']:

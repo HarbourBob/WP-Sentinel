@@ -34,7 +34,7 @@ def validate(profile, filename):
     if not private.is_dir():
         raise ValueError('Private directory must already exist.')
     if os.name == 'posix' and private.stat().st_mode & 0o077:
-        raise ValueError('Private directory must have permissions 700.')
+        raise ValueError('Private directory must have permissions 700. Use a dedicated folder outside the site. On Linux, create one with mkdir -m 700 FOLDER.')
     refs = profile.get("references", [])
     if not isinstance(refs, list) or len(refs) > 100:
         raise ValueError("Expected at most 100 saved references")
@@ -81,6 +81,8 @@ def parser():
     c.add_argument('--core-version', default='')
     c.add_argument('--locale', default='en_US')
     sub.add_parser('show')
+    c = sub.add_parser('file-summary', allow_abbrev=False, help='Print coarse local text indicators without file contents, paths or hashes')
+    c.add_argument('--file', required=True, help='Site-relative file in this profile')
     c = sub.add_parser('save-references', allow_abbrev=False)
     c.add_argument('--output', type=Path, required=True)
     c.add_argument('--reference', action='append', required=True)
@@ -104,6 +106,7 @@ def parser():
     for scan_name in ('scan', 'routine-check'):
         c = sub.add_parser(scan_name, allow_abbrev=False)
         c.add_argument('--file-inventory', action='store_true')
+        c.add_argument('--watch-file', action='append', default=[], help='Flag an exact relative path whenever present. Repeat for multiple files.')
         c.add_argument('--no-saved-references', action='store_true')
         c.add_argument('--max-file-mb', type=int, default=20)
         c.add_argument('--max-files', type=int)
@@ -199,6 +202,8 @@ def command(args, profile):
         tail = common + ['--output', str(private / ('report-' + stamp)), '--max-file-mb', str(args.max_file_mb)]
         if args.file_inventory:
             tail += ['--file-inventory']
+        for path in getattr(args, 'watch_file', []):
+            tail.append('--watch-file=' + path)
         if args.core:
             if not (root / 'wp-includes').is_dir():
                 raise ValueError('Cannot check core in a backup without wp-includes. Omit --core.')
@@ -327,6 +332,38 @@ def command(args, profile):
                 tail.append('--' + key.replace('_', '-'))
     return [sys.executable, '-B', '-I', '-S', str(HERE / script)] + tail
 
+def file_summary(root, relative):
+    """Return a closed set of buckets. Never copy strings from the file into output."""
+    try:
+        data, _ = q.read_regular(q.target_path(root, relative))
+    except (OSError, ValueError):
+        raise ValueError('Choose a readable, regular file within the profile root, up to 50 MiB, without links.') from None
+    spec = importlib.util.spec_from_file_location('summary_scanner', HERE / 'sentinel.py')
+    scanner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(scanner)
+    patterns = {
+        'php_openings': rb'<\?(?:php\b|=)',
+        'request_variables': rb'\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b',
+        'variable_calls': rb'\$[a-z_]\w{0,127}\s*\(',
+        'decoding_calls': rb'\b(?:base64_decode|gzinflate|gzdecode|gzuncompress|hex2bin|str_rot13)\s*\(',
+        'escaped_bytes': rb'\\(?:x[0-9a-f]{2}|[0-7]{2,3})',
+        'jumps': rb'\bgoto\s+\w+\s*;',
+        'wp_hooks': rb'\b(?:add_action|add_filter|register_rest_route)\s*\(',
+        'file_writes': rb'\b(?:file_put_contents|fwrite|move_uploaded_file)\s*\(',
+        'long_lines': rb'[^\r\n]+',
+    }
+    result = {'format': 'sentinel-file-summary-1', 'data_layout': scanner.rule_data_layout(data)}
+    for key, pattern in patterns.items():
+        count = 0
+        for match in re.finditer(pattern, data, re.I):
+            if key == 'long_lines' and match.end() - match.start() < 5000:
+                continue
+            count += 1
+            if count >= 10:
+                break
+        result[key] = '10+' if count >= 10 else '2-9' if count >= 2 else str(count)
+    return result
+
 def main(argv=None):
     args = parser().parse_args(argv)
     os.umask(0o077)
@@ -338,6 +375,9 @@ def main(argv=None):
             print('Created password-free profile: ' + str(args.profile))
             return 0
         profile = read_profile(args.profile)
+        if args.command == 'file-summary':
+            print(json.dumps(file_summary(Path(profile['root']), args.file), indent=2))
+            return 0
         if args.command == 'save-references':
             root, _ = validate(profile, args.profile)
             profile['references'] = ['='.join(reference_parts(ref, root)) for ref in args.reference]

@@ -20,7 +20,7 @@ def concealment_signs(data):
     """Traits unusual in a must-use plugin loader. They rank a file for inspection; none proves malware."""
     signs = []
     if len(data) >= LARGE_MU_PLUGIN:
-        signs.append(f'it is unusually large ({len(data) // 1024} KB) for a must-use plugin loader')
+        signs.append(f'it is unusually large ({len(data):,} bytes, {len(data) / 1024:.2f} KiB) for a must-use plugin loader')
     if any(len(line) >= 5000 for line in data.splitlines()):
         signs.append('it has a very long line')
     if re.search(rb'[A-Za-z0-9+/=]{1000}', data):

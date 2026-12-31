@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import stat
 
-RELEASE = '0.26.16'
+RELEASE = '0.26.17'
 MANIFEST = 'package-manifest.json'
 MAX_BYTES = 16 * 1024 * 1024
 

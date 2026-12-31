@@ -981,7 +981,7 @@ def compare_saved(args):
         result.update(desktop=str(after), warnings=warnings)
         report['checks']['baseline'] = result
         findings.sort(key=lambda f: scanner.SEVERITIES.index(f['severity']))
-        report['priority_counts'] = {level: sum(f['severity'] == level for f in findings) for level in scanner.SEVERITIES}
+        report['priority_counts'] = scanner.priority_counts(findings)
         html = scanner.render_report(report, after / 'report.json', None, show_commands=False)
         scanner.write_atomic(output / 'comparison.html', html)
     except (KeyError, TypeError, AttributeError, IndexError) as error:

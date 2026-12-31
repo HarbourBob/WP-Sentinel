@@ -1,4 +1,4 @@
-# WP Sentinel 0.26.16: Feature List
+# WP Sentinel 0.26.17: Feature List
 
 Both desktop editions support named settings in **Configuration**, daily scans
 with optional email or webhook alerts in **Schedule**, and editable review lists
@@ -19,9 +19,12 @@ This is new, largely untested software with no guarantees. See [Known limits](#k
 
 ## File scanning
 
-- **Pattern rules:** 31 file rules in an editable `rules.json`. They look for decoded
+- **Pattern rules:** 34 file rules in an editable `rules.json`. They look for decoded
   execution, obfuscated code, droppers, request-driven includes, and suspicious
   `.htaccess` handlers and redirects.
+- **Must-use plugins:** A content check combines hook, request, decoding and
+  file-write indicators. Priority totals count each file once per level, even
+  when multiple rules and a watch match the same path.
 - **Location checks:** PHP in uploads, unknown PHP in the site root or directly in
   `wp-content`, double extensions, hidden PHP, stray config files, and symlinks leaving
   the site.

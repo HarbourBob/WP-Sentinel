@@ -38,7 +38,47 @@ def chain(text):
     return '.'.join(f'chr({ord(c)})' for c in text)
 
 
+def rule_payload(day, padding=0):
+    # Harmless data containing the search terms reported in the host's rules.
+    value = json.dumps({'day': day, 'rule': EV + '($sample); wp_insert_user(',
+                        'role': 'administrator', 'literal': "a'b\\c", 'padding': 'x' * padding})
+    quoted = value.replace('\\', '\\\\').replace("'", "\\'")
+    return "<?php\nif ( ! defined( 'WPINC' ) ) {\n    die;\n}\nreturn json_decode( '" + quoted + "' );"
+
+
+def hook_sample():
+    # Inert text with only the reported indicator buckets. No operational payload.
+    return ('<?php /*\n<?php $_GET $_POST hex2bin( gzdecode( \\x41 \\x42\n'
+            + 'add_action( ' * 10 + '\nfwrite(\n' + 'x' * 5100 + '\n*/')
+
+
 class RuleTests(unittest.TestCase):
+    def test_guarded_json_is_strict(self):
+        source = rule_payload(1)
+        self.assertEqual(sentinel.rule_data_layout(source.encode()), 'wpinc-json-return')
+        self.assertEqual(sentinel.rule_data_layout(b'<?php defined("WPINC") || exit(); return json_decode(\'[]\', true); ?>'),
+                         'wpinc-json-return')
+        for invalid in [source + ' extra();', source + ' ?><?php extra();',
+                        source.replace('return ', 'other(); return '),
+                        source.replace('die;', 'other();'), source.replace('WPINC', 'OTHER'),
+                        source.replace('a\\\'b', "a' . something() . 'b"),
+                        source.replace(' );', ' . extra() );'),
+                        source.replace('"day": 1', '"day": invalid'),
+                        source.replace('"day": 1', '"day": NaN'), source[:-4]]:
+            with self.subTest(invalid=invalid):
+                self.assertEqual(sentinel.rule_data_layout(invalid.encode()), 'unconfirmed')
+
+    def test_combined_indicator_rule(self):
+        sample = hook_sample()
+        def hits(text, path='wp-content/mu-plugins/entry.php'):
+            return [item for item in sentinel.detect(text, ('php', 'js'), path)
+                    if item['rule'] == 'mu-hook-decode-write']
+        self.assertEqual([(f['severity'], f['line']) for f in hits(sample)], [('high', 4)])
+        self.assertFalse(hits(sample, 'wp-content/plugins/ordinary/entry.php'))
+        for marker in ('add_action(', '$_POST', 'gzdecode(', 'fwrite(', '\\x42', '<?php', 'x' * 5100):
+            with self.subTest(marker=marker[:10]):
+                self.assertFalse(hits(sample.replace(marker, '', 1)))
+
     # Lines from the published libraries the client named.
     def test_library_code_is_quiet(self):
         samples = {
@@ -158,6 +198,51 @@ class ScanTests(unittest.TestCase):
         strong = dict(rule='request-execution', severity='high', reason='check')
         sentinel.annotate_rule_data([strong], b'<?php exit; ?>')
         self.assertEqual(strong['severity'], 'high')
+
+    def test_changing_guarded_json(self):
+        path = 'wp-content/imunify-security/rules.php'
+        before = self.site('first', {path: rule_payload(1)})
+        after = self.site('second', {path: rule_payload(2, 7 * 1024 * 1024)})
+        _, a = self.scan(before, 'base', '--file-inventory')
+        _, b = self.scan(after, 'later', '--max-file-mb', '20', '--baseline', str(self.work / 'base'))
+        for report in a, b:
+            self.assertEqual({f['rule']: f['severity'] for f in report['findings']},
+                             {'eval-of-variable': 'info', 'admin-account-creation': 'info'})
+            self.assertTrue(all(f['rule_data_layout'] == 'wpinc-json-return' for f in report['findings']))
+        self.assertEqual(b['checks']['baseline']['changed_code_total'], 1)
+        self.assertTrue(all(f.get('since_baseline') == 'changed' for f in b['findings']))
+        outside = self.site('elsewhere', {'wp-content/plugins/test/rules.php': rule_payload(1)})
+        _, report = self.scan(outside, 'other')
+        self.assertEqual({f['severity'] for f in report['findings']}, {'medium', 'review'})
+
+    def test_watched_paths_count_once(self):
+        before = self.site('clean', {})
+        self.scan(before, 'base', '--file-inventory')
+        files = {self.MU + 'main.php': hook_sample(), self.MU + 'large.php': 'x' * 5100,
+                 self.MU + 'empty.php': '', self.MU + 'sub/empty.php': '', 'wp-content/plugins/sample/.hidden.php': '<?php'}
+        after = self.site('later', files)
+        options = ['--watch-file', 'missing.php']
+        for path in list(files)[:3]:
+            options.extend(['--watch-file', path])
+        code, report = self.scan(after, 'second', '--baseline', str(self.work / 'base'), '--persistence',
+                                 '--fail-on', 'high', *options)
+        self.assertEqual(code, 4)
+        self.assertEqual(report['priority_counts']['high'], 5)
+        self.assertEqual(report['finding_counts']['high'], 9)
+        self.assertEqual(len(report['findings']), 9)
+        self.assertEqual(report['checks']['watched_files']['missing.php'], 'Not observed')
+        html = (self.work / 'second/report.html').read_text('utf-8')
+        self.assertIn('class="card high"><b>5</b>', html)
+        self.assertIn('mu-hook-decode-write', html)
+        self.assertNotIn('watched-path-present · watch', html)
+        # Reviewing all rule matches must never hide a path explicitly being watched.
+        for finding in report['findings']:
+            if finding['source'] == 'file':
+                finding['review'] = {'note': 'test'}
+        html = sentinel.render_report(report, None, None, show_commands=False)
+        self.assertIn('class="card high"><b>3</b>', html)
+        self.assertEqual(html.count('watched-path-present · watch'), 3)
+        self.assertEqual(sentinel.priority_counts([dict(source='database', location='same', severity='high')] * 2)['high'], 2)
 
     def test_watch_and_sizes(self):
         path = self.MU + 'plugin.php'

@@ -341,26 +341,9 @@ def file_summary(root, relative):
     spec = importlib.util.spec_from_file_location('summary_scanner', HERE / 'sentinel.py')
     scanner = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(scanner)
-    patterns = {
-        'php_openings': rb'<\?(?:php\b|=)',
-        'request_variables': rb'\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b',
-        'variable_calls': rb'\$[a-z_]\w{0,127}\s*\(',
-        'decoding_calls': rb'\b(?:base64_decode|gzinflate|gzdecode|gzuncompress|hex2bin|str_rot13)\s*\(',
-        'escaped_bytes': rb'\\(?:x[0-9a-f]{2}|[0-7]{2,3})',
-        'jumps': rb'\bgoto\s+\w+\s*;',
-        'wp_hooks': rb'\b(?:add_action|add_filter|register_rest_route)\s*\(',
-        'file_writes': rb'\b(?:file_put_contents|fwrite|move_uploaded_file)\s*\(',
-        'long_lines': rb'[^\r\n]+',
-    }
     result = {'format': 'sentinel-file-summary-1', 'data_layout': scanner.rule_data_layout(data)}
-    for key, pattern in patterns.items():
-        count = 0
-        for match in re.finditer(pattern, data, re.I):
-            if key == 'long_lines' and match.end() - match.start() < 5000:
-                continue
-            count += 1
-            if count >= 10:
-                break
+    for key in scanner.INDICATORS:
+        count = scanner.indicator_count(data, key)
         result[key] = '10+' if count >= 10 else '2-9' if count >= 2 else str(count)
     return result
 

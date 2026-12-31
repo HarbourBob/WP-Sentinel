@@ -1,4 +1,4 @@
-WORDPRESS SENTINEL 0.26.16
+WORDPRESS SENTINEL 0.26.17
 
 BACK UP YOUR SITE FIRST, IF AT ALL POSSIBLE. Keep the backup away from the website.
 
@@ -35,6 +35,14 @@ WHERE TO START
   DATABASE-INVENTORY.txt  Offline check of database backups.
   DATABASE-VERIFY.txt     Check a recorded database operation against live data.
   PACKAGE-CHECK.txt       Confirm an upload matches the release.
+
+WHAT IS NEW IN 0.26.17
+
+- Each file counts once per priority in the report, even when it is watched
+  and triggers several rules. The individual matches are retained.
+- The Imunify check recognises a WPINC guard followed by a literal JSON return.
+- Rule pack 2026.12.25.4 looks for a combination of content indicators in
+  must-use plugins. See RULES.txt for scope and limitations.
 
 WHAT IS NEW IN 0.26.16
 

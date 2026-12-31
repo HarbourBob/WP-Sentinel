@@ -1,4 +1,4 @@
-WORDPRESS SENTINEL 0.26.16 — RULES AND HOW TO READ FINDINGS
+WORDPRESS SENTINEL 0.26.17 — RULES AND HOW TO READ FINDINGS
 
 PRIORITIES
 
@@ -10,6 +10,16 @@ PRIORITIES
 
 Findings are starting points, not verdicts. A legitimate plugin can trigger a rule,
 and malware can avoid every rule. No findings does not mean the site is clean.
+
+From 0.26.17 each file path counts once within each priority. A watch plus
+two High rule matches on the same file count as one High path. A file with
+both High and Medium findings appears once in each of those priorities.
+Other findings, including database rows, still count individually. In
+report.json, priority_counts follows these totals and finding_counts gives
+the individual counts. The findings list keeps the original rule and watch
+records so finding numbers and reviews still refer to the correct evidence.
+When another High finding covers a watch, the page labels it Watched. If
+all such findings move to Info or Reviewed, the watch remains visible.
 
 VERIFIED OFFICIAL
 
@@ -96,8 +106,25 @@ anything, including summary output.
 
 At wp-content/imunify-security/rules.php only, eval-of-variable and
 admin-account-creation can move to Info if the file begins with a recognised
-PHP compiler halt or an immediate exit followed by non-PHP data. Other
-layouts keep normal priorities. Confirm the file with the host before acting.
+PHP compiler halt or an immediate exit followed by non-PHP data. A third
+recognised layout, wpinc-json-return in file-summary, contains a WPINC guard
+and a single return of json_decode with a single-quoted JSON object or array.
+The full file must be inspected. Extra PHP statements, invalid JSON or an
+unrecognised wrapper leave the findings at their normal priority. Higher
+priority matches are unchanged. Confirm the file with the host before acting.
+The direct scanner defaults to a 2 MiB limit. For a 7 MB file, use
+--max-file-mb 20 (already the default for sentinelctl scan).
+
+MUST-USE PLUGIN CONTENT
+
+mu-hook-decode-write is a High triage rule scoped to wp-content/mu-plugins/.
+It looks for a file write together with multiple PHP blocks, many WordPress
+hooks, request variables, decoding calls, escaped bytes and a very long line.
+Inspect the indicated write and check the file against a trusted copy. These
+are text matches, including possible comments and example strings. They do
+not prove that request data reaches the write or establish a malware family.
+Run a fresh scan to check contents. Comparing saved inventories cannot apply
+new content rules to old scans.
 
 WHAT IS CHECKED
 
@@ -162,6 +189,9 @@ rules.json holds "file_rules" (Python regular expressions) and "database_rules"
   severity      high, medium, review or info.
   applies_to    Any of php, js, htaccess.
   all           Patterns that must all match the same file.
+  minimum_indicators  Optional lower bounds (1 to 10) on the fixed text
+                indicators used by file-summary. Requires 0.26.17 or newer.
+                Update the scanner and its pack together.
   reason        Shown in the report.
   literals      Optional, lower case: the rule is skipped unless the file contains one
                 of these. Far faster than running the pattern, but a wrong list makes

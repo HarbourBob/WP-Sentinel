@@ -22,7 +22,7 @@ import urllib.parse
 import urllib.request
 import urllib.error
 
-VERSION = '0.26.16'
+VERSION = '0.26.17'
 
 def progress(stage, done=0, total=0):
     print(f'WPS-PROGRESS {stage} {done} {total}', flush=True)
@@ -73,6 +73,30 @@ STRING_TRICK = re.compile(r'''\\x[0-9a-fA-F]|\\[0-7]{2}|['"]\s*\.\s*['"]''')
 COMMENT_ONLY_PHP = re.compile(rb'\s*<\?php(?=\s|\?>|$)(?:\s|(?://|#(?!\[))(?=(?P<line>(?:(?!\?>)[^\r\n])*))(?P=line)|/\*(?:[^*]|\*(?!/))*\*/)*(?:\?>\s*)?')
 _rule_pack = None
 
+# Use the exact same byte patterns for file-summary and multi-indicator rules.
+INDICATORS = {
+    'php_openings': rb'<\?(?:php\b|=)',
+    'request_variables': rb'\$_(?:GET|POST|REQUEST|COOKIE|FILES)\b',
+    'variable_calls': rb'\$[a-z_]\w{0,127}\s*\(',
+    'decoding_calls': rb'\b(?:base64_decode|gzinflate|gzdecode|gzuncompress|hex2bin|str_rot13)\s*\(',
+    'escaped_bytes': rb'\\(?:x[0-9a-f]{2}|[0-7]{2,3})',
+    'jumps': rb'\bgoto\s+\w+\s*;',
+    'wp_hooks': rb'\b(?:add_action|add_filter|register_rest_route)\s*\(',
+    'file_writes': rb'\b(?:file_put_contents|fwrite|move_uploaded_file)\s*\(',
+    'long_lines': rb'[^\r\n]+',
+}
+
+def indicator_count(data, key, limit=10):
+    count = 0
+    for match in re.finditer(INDICATORS[key], data, re.I):
+        if key == 'long_lines' and match.end() - match.start() < 5000:
+            continue
+        count += 1
+        if count >= limit:
+            break
+    return count
+
+
 def load_rules(path=None):
     """Read and compile the rule pack. Rules are data; nothing in the pack is executed."""
     global _rule_pack
@@ -88,6 +112,11 @@ def load_rules(path=None):
         if rule['id'] in seen or rule['severity'] not in SEVERITIES or not set(rule['applies_to']) <= {'php', 'js', 'htaccess'} or not rule['all']:
             raise ValueError('Invalid rule: ' + str(rule.get('id')))
         seen.add(rule['id'])
+        if 'minimum_indicators' in rule:
+            minimum = rule['minimum_indicators']
+            if (not isinstance(minimum, dict) or not minimum or
+                    any(k not in INDICATORS or type(n) is not int or not 1 <= n <= 10 for k, n in minimum.items())):
+                raise ValueError('Invalid indicator thresholds: ' + rule['id'])
         flags = re.I | (re.M if 'm' in rule.get('flags', '') else 0)
         entry = dict(rule, patterns=[re.compile(expand(item), flags) for item in rule['all']])
         if rule.get('starts'):
@@ -118,7 +147,7 @@ def find_from_anchor(rule, text, lowered):
         found = rule['anchor'].search(lowered, found.start() + 1)
     return None
 
-def detect(text, kinds=('php', 'js', 'htaccess'), location=''):
+def detect(text, kinds=('php', 'js', 'htaccess'), location='', *, data=None):
     findings = []
     normalized = None
     lowered = text.lower()
@@ -136,6 +165,11 @@ def detect(text, kinds=('php', 'js', 'htaccess'), location=''):
             continue
         if 'also_literals' in rule and not all(any(item in lowered for item in group) for group in rule['also_literals']):
             continue
+        if 'minimum_indicators' in rule:
+            if data is None:
+                data = text.encode('utf-8', errors='replace')
+            if not all(indicator_count(data, k, n) >= n for k, n in rule['minimum_indicators'].items()):
+                continue
         if rule.get('scope') == 'normalized':
             if len(text) > 5242880 or ('\\' not in text and '.' not in text) or not STRING_TRICK.search(text):
                 continue
@@ -158,6 +192,50 @@ def detect(text, kinds=('php', 'js', 'htaccess'), location=''):
             findings.append(dict(rule=rule['id'], severity=rule['severity'], reason=rule['reason'], line=text.count('\n', 0, matches[0].start()) + 1))
     return findings
 
+_WPINC_TEST = rb"""defined\s*\(\s*(?:'WPINC'|"WPINC")\s*\)"""
+_STOP = rb"""(?:die|exit)\s*(?:\(\s*(?:'[^'\\]*'|"[^"\\$]*")?\s*\))?\s*;"""
+_GUARD = re.compile(
+    rb'(?:if\s*\(\s*!\s*' + _WPINC_TEST + rb'\s*\)\s*(?:\{\s*' + _STOP + rb'\s*\}|' + _STOP + rb')'
+    rb'|' + _WPINC_TEST + rb'\s*(?:\|\||or\b)\s*' + _STOP + rb')', re.I)
+_JSON_RETURN = re.compile(rb"\s*return\s+\\?json_decode\s*\(\s*'", re.I)
+
+def guarded_json_return(data, prefix):
+    """Accept only a WPINC guard and one literal JSON return. Never parse the body as PHP."""
+    # Avoid a multi-megabyte backtracking expression and bound JSON parsing.
+    if len(data) > 20 * 1024 * 1024:
+        return False
+    start = re.match(rb'(?:\xef\xbb\xbf)?\s*<\?php\s+', prefix, re.I)
+    if not start:
+        return False
+    guard = _GUARD.match(prefix, start.end())
+    if not guard:
+        return False
+    opening = _JSON_RETURN.match(prefix, guard.end())
+    if not opening:
+        return False
+    end = data.rfind(b"'")
+    if end <= opening.end() or len(data) - end > 4096:
+        return False
+    if not re.fullmatch(rb'\s*(?:,\s*(?:true|false)\s*)?\)\s*;\s*(?:\?>\s*)?', data[end+1:], re.I):
+        return False
+    # PHP single-quoted literals only unescape paired backslashes and quoted
+    # apostrophes. An actual quote boundary or an escaped closing quote rejects
+    # the entire wrapper, even if valid JSON occurs elsewhere in the file.
+    literal = data[opening.end():end]
+    unpaired = literal.replace(b'\\\\', b'')
+    if unpaired.endswith(b'\\') or b"'" in unpaired.replace(b"\\'", b''):
+        return False
+    payload = literal.replace(b'\\\\', b'\\').replace(b"\\'", b"'")
+    # Reject excessive container counts before allocating untrusted JSON objects.
+    if payload.count(b'[') + payload.count(b'{') > 250000 or payload.count(b',') > 1000000:
+        return False
+    def invalid_constant(value):
+        raise ValueError('Invalid JSON constant')
+    try:
+        return isinstance(json.loads(payload.decode('utf-8'), parse_constant=invalid_constant), (dict, list))
+    except (ValueError, RecursionError):
+        return False
+
 def rule_data_layout(data):
     """Recognise only narrow, data-only wrappers. No PHP is evaluated."""
     prefix = data[:4096]
@@ -166,6 +244,8 @@ def rule_data_layout(data):
     stub = re.match(rb'\s*<\?php\s+(?:exit|die)\s*(?:\(\s*\))?\s*;\s*\?>', prefix, re.I)
     if stub and data.find(b'<?', stub.end()) < 0 and data.find(b'<%', stub.end()) < 0:
         return 'exit-before-data'
+    if guarded_json_return(data, prefix):
+        return 'wpinc-json-return'
     return 'unconfirmed'
 
 def annotate_rule_data(matches, data):
@@ -174,7 +254,8 @@ def annotate_rule_data(matches, data):
         if (layout != 'unconfirmed' and item['rule'] in ('eval-of-variable', 'admin-account-creation')
                 and item['severity'] in ('medium', 'review')):
             item.update(original_severity=item['severity'], severity='info', rule_data_layout=layout)
-            item['reason'] = 'Matched in data after a PHP stop marker in the Imunify rules file. Verify the file with your host. ' + item['reason']
+            where = 'inside a literal JSON return' if layout == 'wpinc-json-return' else 'after a PHP stop marker'
+            item['reason'] = f'Matched a pattern {where} in the Imunify rules file. Verify the file with your host.'
         else:
             item['reason'] += ' Imunify may store detection patterns here. Check this file with the host before taking action.'
 
@@ -482,7 +563,7 @@ def scan_files(root, max_bytes, max_files, inventory=None, separate_sites=(), co
                 kinds = file_kinds(path.suffix.lower(), name, data)
                 # Most of a site is images and styles that no rule applies to, so leave those as bytes.
                 text = data.decode('utf-8', errors='replace') if kinds or name in {'.user.ini', 'php.ini'} else ''
-                matches = detect(text, kinds, rel) if kinds else []
+                matches = detect(text, kinds, rel, data=data) if kinds else []
                 if matches and rel == 'wp-content/imunify-security/rules.php':
                     annotate_rule_data(matches, data)
                 if rel.startswith('wp-content/uploads/'):
@@ -1367,6 +1448,23 @@ def render_changed_paths(rows, flagged):
                       + listing(items) + '</details>')
     return ''.join(result)
 
+def priority_counts(findings, *, skip_reviewed=False):
+    """Count a file once per priority, keeping every individual finding addressable."""
+    counts = dict.fromkeys(SEVERITIES, 0)
+    seen = set()
+    for finding in findings:
+        level = finding.get('severity')
+        if level not in counts or (skip_reviewed and finding.get('review')):
+            continue
+        path = finding.get('location')
+        if finding.get('source') in ('file', 'watch') and isinstance(path, str) and path:
+            key = level, path
+            if key in seen:
+                continue
+            seen.add(key)
+        counts[level] += 1
+    return counts
+
 def render_report(report, report_path, profile, show_commands=True):
     """Build the HTML report: self-contained, with every imported value escaped.
     A finding may carry 'review' (reviewed as harmless for its exact content) or 'review_changed' (changed since);
@@ -1379,9 +1477,13 @@ def render_report(report, report_path, profile, show_commands=True):
               'info': 'Recorded for comparison. No action needed unless it changes unexpectedly.',
               'reviewed': 'You checked these and recorded them as harmless. They count again if the file changes.'}
     reviewed = sum(1 for finding in report['findings'] if finding.get('review'))
-    counts = report['priority_counts']
-    if reviewed:
-        counts = {level: sum(1 for finding in report['findings'] if finding.get('severity') == level and not finding.get('review')) for level in SEVERITIES}
+    counts = priority_counts(report['findings'], skip_reviewed=True)
+    # Keep the watch as independent evidence, even if the matching file is later
+    # reviewed or downgraded. Never renumber findings used by review commands.
+    high_files = {f['location'] for f in report['findings'] if f.get('source') == 'file'
+                  and f.get('severity') == 'high' and not f.get('review')}
+    watched_high = {f['location'] for f in report['findings'] if f.get('source') == 'watch'
+                    and f.get('location') in high_files}
     levels = list(SEVERITIES) + (['reviewed'] if reviewed else [])
     page = ['<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">',
             "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'\">",
@@ -1404,7 +1506,8 @@ def render_report(report, report_path, profile, show_commands=True):
     for level in levels:
         number = reviewed if level == 'reviewed' else counts.get(level, 0)
         page.append(f'<div class="card {level}"><b>{number}</b>{labels[level]}<br><small>{escape(advice[level])}</small></div>')
-    page.append('</div>')
+    page.append('</div><p class="meta">Each file counts once per priority, including watched paths. '
+                'Several rules can match one file. Other findings count individually.</p>')
     compared = report.get('checks', {}).get('baseline')
     if isinstance(compared, dict) and compared.get('status') == 'compared':
         if compared.get('desktop'):
@@ -1426,11 +1529,17 @@ def render_report(report, report_path, profile, show_commands=True):
         page.append(f'<label><input type="checkbox" data-level="{level}"{checked}> {labels[level]}</label>')
     page.append('<input type="search" id="search" placeholder="Filter by path or rule" aria-label="Filter by path or rule"></div><p class="meta" id="shown"></p>')
     for index, finding in enumerate(report['findings'], 1):
+        watched = finding.get('location') in watched_high
+        if watched and finding.get('source') == 'watch':
+            continue
         level = finding.get('severity', 'review')
         shown_as = 'reviewed' if finding.get('review') else level
         text = (str(finding.get('location', '')) + ' ' + str(finding.get('rule', ''))).lower()
         line = f" · line {escape(finding['line'])}" if finding.get('line') else ''
         tag = (f'<span class="tag reviewed">Reviewed</span>' if finding.get('review') else '') + f'<span class="tag {escape(level)}">{escape(labels.get(level, level))}</span>'
+        if watched and finding.get('source') == 'file' and level == 'high':
+            tag += '<span class="tag">Watched</span>'
+            text += ' watched-path-present'
         page.append(f'<article class="finding {escape(shown_as)}" data-level="{escape(shown_as)}" data-text="{escape(text)}">{tag}#{index}')
         page.append(f"<h3>{escape(finding.get('location', ''))}</h3><div class=\"meta\">{escape(finding.get('rule', ''))} · {escape(finding.get('source', ''))}{line}</div><p>{escape(finding.get('reason', ''))}</p>")
         if finding.get('review'):
@@ -1729,7 +1838,8 @@ def main():
               else f"Baseline: {checks['baseline']['known_findings']} known findings set aside. It has no file inventory, so new files were not listed.", flush=True)
     # Most important first. Finding numbers in the report and commands follow this order.
     findings.sort(key=lambda item: SEVERITIES.index(item['severity']) if item['severity'] in SEVERITIES else len(SEVERITIES))
-    priorities = {level: sum(item['severity'] == level for item in findings) for level in SEVERITIES}
+    priorities = priority_counts(findings)
+    finding_counts = {level: sum(item['severity'] == level for item in findings) for level in SEVERITIES}
     software = software_inventory(root)
     for kind in ('plugins', 'themes'):
         software[kind] = [row for row in software[kind] if f"wp-content/{kind}/{row['slug']}" not in empty_components]
@@ -1737,13 +1847,15 @@ def main():
         checks['software'] = {'status': 'partial', 'limitations': software['limitations']}
     report = dict(version=VERSION, rules_version=pack['version'], site_root=str(root), priority_counts=priorities, created_utc=datetime.datetime.now(datetime.timezone.utc).isoformat(),
                   entries_visited=visited, files_inspected=len(hashes), checks=checks, findings=findings, limitations=limitations,
-                  software=software)
+                  software=software, finding_counts=finding_counts)
     if args.file_inventory:
         report['file_inventory'] = {'filename': 'file-inventory.json', 'hashed_files': sum(e['status'] == 'hashed' for e in file_inventory['entries'].values()), 'traversal_complete': file_inventory['traversal_complete'], 'note': 'Saved from the file-scan phase; exclusions and skipped paths are listed in the inventory. Not an atomic snapshot or clean baseline.'}
     write_atomic(output / 'report.json', json.dumps(report, indent=2))
     write_atomic(output / 'report.html', render_report(report, output / 'report.json', args.command_profile))
     print(f'Finished: {len(hashes)} files inspected; {len(findings)} findings. Reports: {output}')
     print('Priority counts: ' + json.dumps(priorities))
+    if priorities != finding_counts:
+        print('Each file counts once per priority, including watched paths. Individual findings: ' + json.dumps(finding_counts))
     print('Review coverage and limitations before interpreting results. No quarantine actions were performed.')
     status = 0
     if any(isinstance(value, str) and value.startswith('FAILED:') for value in checks.values()):

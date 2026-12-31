@@ -1,4 +1,4 @@
-WORDPRESS SENTINEL 0.26.16 — SCANNING, REVIEWS AND CLEAN-UP FROM A WINDOW (PROTOTYPE)
+WORDPRESS SENTINEL 0.26.17 — SCANNING, REVIEWS AND CLEAN-UP FROM A WINDOW (PROTOTYPE)
 
 Choose About on the top menu to see the version. Click Robert Palmer to visit
 the author's website or Get in touch for support, feature requests and bug reports.

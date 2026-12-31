@@ -1,6 +1,6 @@
 {
   "format": "sentinel-rules-1",
-  "version": "2026.12.25.3",
+  "version": "2026.12.25.4",
   "macros": {
     "gap": "(?:\\s|/\\*(?:[^*]|\\*(?!/))*\\*/|#[^\\n]*\\n|//[^\\n]*\\n)*",
     "request": "\\$_(?:GET|POST|REQUEST|COOKIE)",
@@ -12,6 +12,12 @@
     "notcomment": "^(?![ \\t]*(?:\\*|//|#))[^\\n]*?"
   },
   "file_rules": [
+    {"id": "mu-hook-decode-write", "severity": "high", "applies_to": ["php"],
+     "only_paths": ["wp-content/mu-plugins/"],
+     "literals": ["file_put_contents", "fwrite", "move_uploaded_file"],
+     "minimum_indicators": {"wp_hooks": 10, "request_variables": 2, "decoding_calls": 2, "php_openings": 2, "escaped_bytes": 2, "long_lines": 1},
+     "all": ["\\b(?:file_put_contents|fwrite|move_uploaded_file)\\s*\\("],
+     "reason": "A must-use plugin file combines many WordPress hooks, request input, decoding, escaped bytes, multiple PHP blocks, a very long line and a file write. Inspect the write at the indicated line. These text matches do not establish data flow or identify a specific backdoor."},
     {"id": "dynamic-decoding", "severity": "high", "applies_to": ["php"],
      "literals": ["eval", "assert"], "also_literals": [["base64_decode", "gzinflate", "gzuncompress", "gzdecode", "str_rot13", "convert_uudecode", "hex2bin"]],
      "starts": ["eval", "assert"],
